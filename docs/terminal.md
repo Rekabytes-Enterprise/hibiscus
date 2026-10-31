@@ -91,3 +91,5 @@ Fullscreen color mode uses the aubergine background and raspberry highlights. CL
 Native runtime diagnostics are sanitized and bounded. Provider bodies and credentials are not printed into the transcript. A diagnostic does not imply successful authentication or run completion. Initial startup or terminal I/O errors may exit when a usable UI cannot be established.
 
 Automated PTY tests check bytes, keyboard behavior and reconstructed views. They do not prove flicker-free rendering, clipboard success or perfect Unicode alignment in every physical terminal. Report the terminal, OS and minimal reproduction without sharing private conversations or credentials.
+
+The fullscreen HIBI banner stays pinned above conversations, including resumed chats. Its panel shows the current thinking level beside model/workspace/session information. It compacts on small terminals so dialogs and the composer remain usable; only the conversation body scrolls.

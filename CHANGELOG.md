@@ -4,6 +4,11 @@ All notable changes to Hibiscus are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- Keep the raspberry HIBI banner pinned above TUI conversations, with live thinking/model/workspace/session metadata and compact layouts for small terminals.
+- Remove thinking confirmations from TUI chat and the obsolete Pi attribution from CLI confirmations; guard installer wording against the old Pi-ready message.
+
 ## [0.3.6] - 2026-10-31
 
 ### Added

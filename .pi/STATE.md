@@ -1,5 +1,13 @@
 # Current state
 
+## Local persistent HIBI header, 2026-11-01
+
+The owner requested keeping the large TUI HIBI banner throughout conversation pages, replacing the smaller flower header, and adding thinking to its info panel. Local changes on dev after c601b24 implement this without a version bump, install, commit, push or release. Published v0.3.6 remains unchanged.
+
+src/tui/header.rs owns the raspberry slanted solid-cell logo and version/model/thinking/workspace/session panel. It stays above chat/scroll/new/resume and compacts on short/narrow terminals, reserving space for active dialogs and composer. The renderer's actual header height drives transcript selection, modal cursor position and paging/picker capacity. Header chrome stays outside transcript/session history; idle hints alone disappear after chat. Fullscreen thinking changes are quiet; CLI prints native confirmation without the leftover Pi attribution. The v0.3.6 installer already had correct wording; new shell assertions prevent regression to the old Pi-ready message. Older updaters can still print the installer text compiled into their old binary during upgrade.
+
+Verification: full native suite passes 169 unit and 53 integration tests, strict all-target Clippy, formatting/diff checks and installer/syntax tests pass. Actual color/NO_COLOR PTYs cover live thinking updates, chat/scroll, new/resumed sessions, a 42x14 searchable model picker, unchanged provider counts and header exclusion from session history. CLI confirmation makes no provider requests. A 120x32 preview was rendered from actual TUI bytes after two turns against a synthetic local provider; thinking high, one native session and four canonical messages were verified. The preview is not a physical terminal or live-account acceptance claim. No remote actions or global installation were performed for this task.
+
 ## v0.3.6 published, 2026-10-31
 
 The owner requested committing all current work and releasing a new tag to Rekabytes-Enterprise/hibiscus. Release commit 20b4a520fd0e243bb4737faeb5959f8116f88989 contains all 80 changed files, including the existing architecture skill. Annotated v0.3.6 points to that exact source and was pushed with dev. GitHub Release v0.3.6 is published, non-prerelease and latest: https://github.com/Rekabytes-Enterprise/hibiscus/releases/tag/v0.3.6. Publication time is 2026-10-31T15:22:47Z. npm registry publication is separate and was not performed; main and prior release tags remain unchanged.
