@@ -1489,6 +1489,7 @@ fn repeated_successful_loopback_probes_stop_and_a_file_edit_allows_rechecking() 
                         thread::sleep(Duration::from_millis(5));
                         continue;
                     };
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
