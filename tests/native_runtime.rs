@@ -1142,7 +1142,7 @@ fn github_issue_inventory_has_a_direct_lookup_and_completion_rule() {
         "Skip auth, CLI version, remote, branch, closed-issue and source checks",
         "If the first call fails, use its error",
         "For an explicit implementation audit, check the selected issues and relevant code",
-        "Direct GitHub CLI lookups skip this skill",
+        "Use `gh` for direct GitHub issue lookups",
     ] {
         assert!(system.contains(guidance), "{guidance}");
     }
@@ -1156,39 +1156,54 @@ fn github_issue_inventory_has_a_direct_lookup_and_completion_rule() {
 
 #[test]
 fn web_research_uses_the_existing_shell_and_requires_source_evidence() {
+    const EVIDENCE: &str = "RELEASE_FIXTURE_EVIDENCE";
+    const SOURCE: &str = "https://example.org/releases/latest";
     let f = Fixture::new(
         "responses",
         vec![
             calls(vec![(
-                "read",
-                json!({"path":"app/bundled-skills/public-research/SKILL.md"}),
+                "bash",
+                json!({"command": "IFS= read -r url < source-url && curl -q -fsSL --noproxy '*' --connect-timeout 5 --max-time 15 --max-redirs 3 --proto '=http,https' --proto-redir '=http,https' -- \"$url\""}),
             )]),
-            response("PUBLIC_RESEARCH"),
+            response(&format!("Release notes: {SOURCE}")),
         ],
     );
-    good(&f.run("", &["Find a public research report."]));
+    let config: Value =
+        serde_json::from_slice(&fs::read(f.root.join("app/config.json")).unwrap()).unwrap();
+    let base_url = config["providers"][0]["baseUrl"].as_str().unwrap();
+    fs::write(f.root.join("source-url"), format!("{base_url}/models\n")).unwrap();
+    fs::write(
+        f.root.join("rooxcode-catalog.json"),
+        json!({"status":200,"body":{"title":EVIDENCE,"url":SOURCE}}).to_string(),
+    )
+    .unwrap();
+    let output = f.run(
+        "",
+        &["Summarize the current release notes from the public source."],
+    );
+    good(&output);
     let requests = f.captured();
+    assert_eq!(requests.len(), 2);
     let system = requests[0]["instructions"].as_str().unwrap();
     for guidance in [
-        "uses the existing bash tool with curl",
-        "when it is installed and the shell has network access",
-        "Open the original sources",
-        "Put direct source links beside claims they support",
+        "Start directly in bash",
+        "Fetch a supplied public URL directly",
+        "publisher, official docs, dated feeds or public JSON",
+        "--connect-timeout 5 --max-time 15 --max-redirs 3",
+        "use no credentials or cookies",
+        "Batch independent fetches in one shell call",
+        "try one relevant alternative for a routine lookup",
+        "Distinguish zero matches from a failed search",
+        "supported by original sources or matching public copies",
+        "answer with direct links",
     ] {
         assert!(system.contains(guidance), "{guidance}");
     }
-    let skill = f.root.join("app/bundled-skills/public-research/SKILL.md");
-    assert!(system.contains(&skill.display().to_string()));
+    assert!(!system.contains("bundled-skills/public-research"));
     let continuation = requests[1]["input"].to_string();
-    for guidance in [
-        "Split mixed requests into separate lookups",
-        "Explicit zero matches",
-        "Change source type after two unproductive lookups",
-        "stop requests to that source",
-        "Retry a transient timeout or server error at most once",
-    ] {
-        assert!(continuation.contains(guidance), "{guidance}");
-    }
+    assert!(continuation.contains(EVIDENCE), "{continuation}");
+    assert!(continuation.contains(SOURCE));
+    assert!(String::from_utf8_lossy(&output.stdout).contains(SOURCE));
     let tools = requests[0]["tools"].as_array().unwrap();
     assert!(tools.iter().any(|tool| tool["name"] == "bash"));
     assert!(!tools
