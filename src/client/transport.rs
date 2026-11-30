@@ -223,6 +223,18 @@ impl Events for Inbox {
         }
     }
 }
+// serde_json treats this first key as a special RawValue wrapper. It is not
+// part of the RPC format, so the optimized map readers reject it explicitly.
+fn first_wire_key<'de, M: MapAccess<'de>>(
+    map: &mut M,
+) -> std::result::Result<Option<String>, M::Error> {
+    let first = map.next_key::<String>()?;
+    if first.as_deref() == Some("$serde_json::private::RawValue") {
+        return Err(serde::de::Error::custom("unexpected raw JSON wrapper"));
+    }
+    Ok(first)
+}
+
 // Unlike IgnoredAny, this walks strings through serde_json's normal escape
 // decoder (including surrogate validation), but never retains array elements.
 struct ValidateValue;
@@ -273,6 +285,9 @@ impl<'de> DeserializeSeed<'de> for ValidateValue {
                 Ok(())
             }
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<(), M::Error> {
+                if first_wire_key(&mut map)?.is_some() {
+                    map.next_value_seed(ValidateValue)?;
+                }
                 while map.next_key::<String>()?.is_some() {
                     map.next_value_seed(ValidateValue)?;
                 }
@@ -423,22 +438,24 @@ fn decode_record(bytes: &[u8]) -> serde_json::Result<Value> {
                     let mut fields = serde_json::Map::new();
                     let mut partial = None::<&RawValue>;
                     let mut message = None::<&RawValue>;
-                    while let Some(key) = input.next_key::<String>()? {
-                        if key == "partialResult" {
+                    let mut key = first_wire_key(&mut input)?;
+                    while let Some(name) = key {
+                        if name == "partialResult" {
                             let raw: &RawValue = input.next_value()?;
                             // Validate even earlier duplicate fields; the ordinary
                             // Value decoder validates each occurrence before replacing it.
                             validate_raw(raw).map_err(serde::de::Error::custom)?;
                             partial = Some(raw);
                             fields.remove("partialResult");
-                        } else if key == "message" {
+                        } else if name == "message" {
                             let raw: &RawValue = input.next_value()?;
                             validate_raw(raw).map_err(serde::de::Error::custom)?;
                             message = Some(raw);
                             fields.remove("message");
                         } else {
-                            fields.insert(key, input.next_value()?);
+                            fields.insert(name, input.next_value()?);
                         }
+                        key = input.next_key()?;
                     }
                     if let Some(raw) = partial {
                         if fields.get("type").and_then(Value::as_str)
@@ -657,6 +674,23 @@ mod tests {
     use super::*;
     use crate::client::socket;
     use serde_json::json;
+
+    #[test]
+    fn optimized_rpc_maps_reject_internal_json_wrappers() {
+        for wire in [
+            r#"{"$serde_json::private::RawValue":{},"type":"agent_settled"}"#,
+            r#"{"type":"tool_execution_update","partialResult":[{"$serde_json::private::RawValue":{}}]}"#,
+            r#"{"type":"message_start","message":{"role":"user","content":[{"type":"image","data":{"\u0024serde_json::private::RawValue":{}}}]}}"#,
+        ] {
+            assert!(serde_json::from_str::<Value>(wire).is_err(), "{wire}");
+            assert!(decode_record(wire.as_bytes()).is_err(), "{wire}");
+        }
+        let ordinary = r#"{"type":"agent_settled","$serde_json::private::RawValue":"data"}"#;
+        assert_eq!(
+            decode_record(ordinary.as_bytes()).unwrap(),
+            serde_json::from_str::<Value>(ordinary).unwrap()
+        );
+    }
     fn wait_closed(inbox: &Inbox) {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut state = inbox.shared.state.lock().unwrap();
