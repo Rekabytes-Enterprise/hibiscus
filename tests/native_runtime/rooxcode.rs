@@ -393,6 +393,10 @@ fn rooxcode_mid_stream_errors_do_not_commit_or_execute_tool_calls() {
     assert!(!String::from_utf8_lossy(&output.stderr).contains("PRIVATE_STREAM_FAILURE"));
 }
 
+// Leave room for the full system prompt, tool definitions, and the longer
+// workspace paths on CI. The large read still crosses the request budget.
+const LARGE_HISTORY_CONTEXT_WINDOW: usize = 40_000;
+
 #[test]
 fn rooxcode_compacts_large_tool_history_in_bounded_requests_and_continues() {
     let read = (
@@ -414,7 +418,7 @@ fn rooxcode_compacts_large_tool_history_in_bounded_requests_and_continues() {
     let f = Fixture::new("chat_completions", replies);
     setup(
         &f,
-        json!([{"id":"bounded-model","reasoning":true,"reasoning_efforts":["high"],"context_window":28000,"max_request_bytes":10485760,"max_messages":256}]),
+        json!([{"id":"bounded-model","reasoning":true,"reasoning_efforts":["high"],"context_window":LARGE_HISTORY_CONTEXT_WINDOW,"max_request_bytes":10485760,"max_messages":256}]),
     );
     fs::write(
         f.root.join("large.txt"),
@@ -448,7 +452,10 @@ fn rooxcode_compacts_large_tool_history_in_bounded_requests_and_continues() {
     for request in &*requests {
         assert_eq!(request["reasoning_effort"], "high");
         // The request budget: four fifths of the window less the default 4096 output tokens.
-        assert!(serde_json::to_vec(request).unwrap().len() < (28000 - 4096) * 4 / 5);
+        assert!(
+            serde_json::to_vec(request).unwrap().len()
+                < (LARGE_HISTORY_CONTEXT_WINDOW - 4096) * 4 / 5
+        );
     }
     assert!(requests.last().unwrap()["messages"]
         .as_array()
@@ -487,7 +494,7 @@ fn rooxcode_failed_compaction_keeps_original_prompt_and_tool_history() {
     );
     setup(
         &f,
-        json!([{"id":"bounded-model","context_window":28000,"max_request_bytes":10485760}]),
+        json!([{"id":"bounded-model","context_window":LARGE_HISTORY_CONTEXT_WINDOW,"max_request_bytes":10485760}]),
     );
     fs::write(
         f.root.join("large.txt"),

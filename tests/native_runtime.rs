@@ -1099,6 +1099,62 @@ fn project_instructions_and_skill_catalog_enter_native_prompt() {
 }
 
 #[test]
+fn github_issue_inventory_has_a_direct_lookup_and_completion_rule() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let issues: Vec<_> = (1..=6)
+        .map(|id| json!({"number":id,"title":format!("Issue {id}"),"url":format!("https://github.com/example/project/issues/{id}")}))
+        .collect();
+    let answer = issues
+        .iter()
+        .map(|issue| issue["url"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // The fixture scripts the model's tool choice. This checks the shipped
+    // instructions and tool round trip with no GitHub connection.
+    let f = Fixture::new(
+        "responses",
+        vec![
+            calls(vec![(
+                "bash",
+                json!({"command":"./gh issue list --repo example/project --state open --json number,title,url"}),
+            )]),
+            response(&answer),
+        ],
+    );
+    let gh = f.root.join("gh");
+    fs::write(
+        &gh,
+        format!("#!/bin/sh\n[ \"$*\" = 'issue list --repo example/project --state open --json number,title,url' ] || exit 1\nprintf '%s\\n' '{}'\n", json!(issues)),
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = f.run("", &["What issues are open in example/project?"]);
+    good(&output);
+    let requests = f.captured();
+    assert_eq!(requests.len(), 2);
+    let system = requests[0]["instructions"].as_str().unwrap();
+    for guidance in [
+        "start with `gh issue list` through bash",
+        "account for the list limit",
+        "return the list and links and end the turn",
+        "Fetch issue bodies only when needed to answer, batching independent detail reads",
+        "Skip auth, CLI version, remote, branch, closed-issue and source checks",
+        "If the first call fails, use its error",
+        "For an explicit implementation audit, check the selected issues and relevant code",
+        "Direct GitHub CLI lookups skip this skill",
+    ] {
+        assert!(system.contains(guidance), "{guidance}");
+    }
+    let result = requests[1]["input"].to_string();
+    let reply = String::from_utf8_lossy(&output.stdout);
+    for link in answer.lines() {
+        assert!(result.contains(link), "tool result is missing {link}");
+        assert!(reply.contains(link), "reply is missing {link}");
+    }
+}
+
+#[test]
 fn web_research_uses_the_existing_shell_and_requires_source_evidence() {
     let f = Fixture::new(
         "responses",
@@ -1433,6 +1489,7 @@ fn repeated_successful_loopback_probes_stop_and_a_file_edit_allows_rechecking() 
                         thread::sleep(Duration::from_millis(5));
                         continue;
                     };
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
