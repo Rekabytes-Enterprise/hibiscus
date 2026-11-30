@@ -236,7 +236,7 @@ jobs:
           BUILD_RUNNER: ${{ env.BUILD_RUNNER }}
         run: |
           case "$TARGET:$BUILD_RUNNER" in
-            x86_64-unknown-linux-musl:ubuntu-latest | aarch64-unknown-linux-musl:ubuntu-latest | x86_64-apple-darwin:macos-15-intel | aarch64-apple-darwin:macos-15) ;;
+            x86_64-unknown-linux-musl:ubuntu-latest | aarch64-unknown-linux-musl:ubuntu-latest | x86_64-apple-darwin:macos-15-intel | aarch64-apple-darwin:macos-15-intel) ;;
             *) exit 1 ;;
           esac
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -282,7 +282,12 @@ jobs:
         shell: bash
         run: |
           cargo build --locked --release --target "$TARGET"
-          codesign --force --sign - "target/$TARGET/release/hibiscus"
+          binary="target/$TARGET/release/hibiscus"
+          arch=${TARGET%%-*}
+          if [ "$arch" = aarch64 ]; then arch=arm64; fi
+          test "$(lipo -archs "$binary")" = "$arch"
+          codesign --force --sign - "$binary"
+          codesign --verify --strict "$binary"
       - name: Package binary and receipt
         id: receipt
         shell: bash
@@ -334,7 +339,7 @@ jobs:
           BUILD_RUNNER: ${{ env.BUILD_RUNNER }}
         run: |
           case "$TARGET:$BUILD_RUNNER" in
-            x86_64-unknown-linux-musl:ubuntu-latest | aarch64-unknown-linux-musl:ubuntu-latest | x86_64-apple-darwin:macos-15-intel | aarch64-apple-darwin:macos-15) ;;
+            x86_64-unknown-linux-musl:ubuntu-latest | aarch64-unknown-linux-musl:ubuntu-latest | x86_64-apple-darwin:macos-15-intel | aarch64-apple-darwin:macos-15-intel) ;;
             *) exit 1 ;;
           esac
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -380,7 +385,12 @@ jobs:
         shell: bash
         run: |
           cargo build --locked --release --target "$TARGET"
-          codesign --force --sign - "target/$TARGET/release/hibiscus"
+          binary="target/$TARGET/release/hibiscus"
+          arch=${TARGET%%-*}
+          if [ "$arch" = aarch64 ]; then arch=arm64; fi
+          test "$(lipo -archs "$binary")" = "$arch"
+          codesign --force --sign - "$binary"
+          codesign --verify --strict "$binary"
       - name: Package binary and receipt
         id: receipt
         shell: bash
@@ -432,7 +442,7 @@ jobs:
           BUILD_RUNNER: ${{ env.BUILD_RUNNER }}
         run: |
           case "$TARGET:$BUILD_RUNNER" in
-            x86_64-unknown-linux-musl:ubuntu-latest | aarch64-unknown-linux-musl:ubuntu-latest | x86_64-apple-darwin:macos-15-intel | aarch64-apple-darwin:macos-15) ;;
+            x86_64-unknown-linux-musl:ubuntu-latest | aarch64-unknown-linux-musl:ubuntu-latest | x86_64-apple-darwin:macos-15-intel | aarch64-apple-darwin:macos-15-intel) ;;
             *) exit 1 ;;
           esac
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -478,7 +488,12 @@ jobs:
         shell: bash
         run: |
           cargo build --locked --release --target "$TARGET"
-          codesign --force --sign - "target/$TARGET/release/hibiscus"
+          binary="target/$TARGET/release/hibiscus"
+          arch=${TARGET%%-*}
+          if [ "$arch" = aarch64 ]; then arch=arm64; fi
+          test "$(lipo -archs "$binary")" = "$arch"
+          codesign --force --sign - "$binary"
+          codesign --verify --strict "$binary"
       - name: Package binary and receipt
         id: receipt
         shell: bash
@@ -507,7 +522,8 @@ jobs:
   macos_arm64:
     needs: [verify, test_source]
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
+    # Clang builds the ARM64 slice on Intel without another Apple Silicon runner.
+    runs-on: macos-15-intel
     timeout-minutes: 25
     permissions:
       contents: read
@@ -516,7 +532,7 @@ jobs:
       cache_key: ${{ steps.receipt.outputs.cache_key }}
     env:
       TARGET: aarch64-apple-darwin
-      BUILD_RUNNER: macos-15
+      BUILD_RUNNER: macos-15-intel
     steps:
       - name: Validate frozen source
         shell: bash
@@ -530,7 +546,7 @@ jobs:
           BUILD_RUNNER: ${{ env.BUILD_RUNNER }}
         run: |
           case "$TARGET:$BUILD_RUNNER" in
-            x86_64-unknown-linux-musl:ubuntu-latest | aarch64-unknown-linux-musl:ubuntu-latest | x86_64-apple-darwin:macos-15-intel | aarch64-apple-darwin:macos-15) ;;
+            x86_64-unknown-linux-musl:ubuntu-latest | aarch64-unknown-linux-musl:ubuntu-latest | x86_64-apple-darwin:macos-15-intel | aarch64-apple-darwin:macos-15-intel) ;;
             *) exit 1 ;;
           esac
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -576,7 +592,12 @@ jobs:
         shell: bash
         run: |
           cargo build --locked --release --target "$TARGET"
-          codesign --force --sign - "target/$TARGET/release/hibiscus"
+          binary="target/$TARGET/release/hibiscus"
+          arch=${TARGET%%-*}
+          if [ "$arch" = aarch64 ]; then arch=arm64; fi
+          test "$(lipo -archs "$binary")" = "$arch"
+          codesign --force --sign - "$binary"
+          codesign --verify --strict "$binary"
       - name: Package binary and receipt
         id: receipt
         shell: bash

@@ -16,7 +16,9 @@ To test the cache recovery transport without publishing:
 gh workflow run release.yml --ref dev -f direct_upload=true
 ```
 
-For an explicitly authorized rebuild of an existing immutable tag, provide `release_tag`. The workflow verifies its version and exact checked-out commit. Recovery with `direct_upload=true` requires that tag's GitHub Release to already be a draft. No-tag dispatches never run the writer. Use the current workflow on `dev` even when rebuilding an older source tag.
+For an explicitly authorized rebuild of an existing immutable tag, provide `release_tag` to the current workflow on `main` or `dev`. The workflow verifies the tag's version and exact checked-out commit. Both transports require an existing draft. If the original run failed before creating one, create the draft for the verified tag separately when authorized. No-tag dispatches never run the writer.
+
+Both macOS CLI builds use the Intel macOS runner. The Apple Silicon archive is cross-compiled, checked for its ARM64 architecture and verified after ad hoc signing. Desktop still builds on its native runners. If Desktop signing and provenance passed, recover the CLI draft before rerunning only the Desktop upload job from the tag's original run. That job can reuse the signed `desktop-release` artifact for five days.
 
 ## Ownership and trust
 
