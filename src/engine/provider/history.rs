@@ -111,14 +111,70 @@ fn shrink_result(content: &mut Vec<Block>) {
 }
 
 /// Long strings in tool-call arguments, such as a written file or an SVG.
+/// Commands stay whole: they are short, and a model copies what its earlier
+/// calls look like, so a stub in place of a command got run as one. Other
+/// strings keep their start and end, so a copy of one is plainly incomplete.
 fn shrink_value(value: &mut Value) {
     match value {
-        Value::String(s) if s.len() > SMALL => {
-            *s = format!("[{} left out of older history]", kb(s.len()));
-        }
+        Value::String(s) if s.len() > SMALL => *s = clip(s),
         Value::Array(items) => items.iter_mut().for_each(shrink_value),
-        Value::Object(map) => map.values_mut().for_each(shrink_value),
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if key != "command" {
+                    shrink_value(child);
+                }
+            }
+        }
         _ => {}
+    }
+}
+
+/// The start and end of a long argument, with a stub giving its size between them.
+fn clip(s: &str) -> String {
+    let mut head = HEAD;
+    while !s.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = s.len() - HEAD;
+    while !s.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!(
+        "{}\n[… {} left out of older history …]\n{}",
+        &s[..head],
+        kb(s.len()),
+        &s[tail..]
+    )
+}
+
+/// Whether `line` is only a stub that older history puts in place of an
+/// argument: the current `[… 1.7 KB left out of older history …]` or the
+/// earlier `[1.7 KB left out of older history]`.
+pub(in crate::engine) fn is_stub(line: &str) -> bool {
+    let Some(inner) = line
+        .trim()
+        .strip_prefix('[')
+        .and_then(|l| l.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let inner = inner
+        .strip_prefix("… ")
+        .and_then(|i| i.strip_suffix(" …"))
+        .unwrap_or(inner);
+    inner
+        .strip_suffix(" KB left out of older history")
+        .is_some_and(|size| size.parse::<f64>().is_ok())
+}
+
+/// The first history stub standing on its own line in any string argument.
+/// A stub inside other text on its line, such as `echo '[… stub …]'`, is data.
+pub(in crate::engine) fn stub_in(args: &Value) -> Option<&str> {
+    match args {
+        Value::String(s) => s.lines().find(|line| is_stub(line)).map(str::trim),
+        Value::Array(items) => items.iter().find_map(stub_in),
+        Value::Object(map) => map.values().find_map(stub_in),
+        _ => None,
     }
 }
 
@@ -228,12 +284,19 @@ mod tests {
             panic!()
         };
         assert_eq!(arguments["path"], "a.txt");
-        assert_eq!(arguments["content"], "[4.9 KB left out of older history]");
+        assert_eq!(
+            arguments["content"],
+            format!(
+                "{}\n[… 4.9 KB left out of older history …]\n{}",
+                "x".repeat(HEAD),
+                "x".repeat(HEAD)
+            )
+        );
         let raw = provider_data.as_ref().unwrap()["message"]["tool_calls"][0]["function"]
             ["arguments"]
             .as_str()
             .unwrap();
-        assert!(raw.len() < 100 && raw.contains("a.txt"), "{raw}");
+        assert!(raw.len() < 1000 && raw.contains("a.txt"), "{raw}");
         // Until 10 more results arrive, the request's start stays the same.
         let more = turns(29);
         let later = lean(&more);
@@ -378,5 +441,47 @@ mod replay {
             all_after as f64 / 4e6,
             100.0 - all_after as f64 * 100.0 / all_before.max(1) as f64
         );
+    }
+
+    #[test]
+    fn older_commands_stay_whole_and_other_arguments_keep_both_ends() {
+        let command = format!("printf start; {}; printf end", "true; ".repeat(600));
+        let content = format!("é{}END", "y".repeat(5000));
+        let mut args = json!({"command": command, "files": [{"content": content}]});
+        shrink_value(&mut args);
+        assert_eq!(args["command"], command);
+        let clipped = args["files"][0]["content"].as_str().unwrap();
+        assert!(
+            clipped.starts_with('é') && clipped.ends_with("END"),
+            "{clipped}"
+        );
+        assert!(clipped.contains("\n[… 4.9 KB left out of older history …]\n"));
+        assert_eq!(
+            stub_in(&args),
+            Some("[… 4.9 KB left out of older history …]")
+        );
+    }
+
+    #[test]
+    fn stubs_are_found_only_on_their_own_line() {
+        for stub in [
+            "[1.7 KB left out of older history]",
+            "  [12.0 KB left out of older history]\n",
+            "[… 0.3 KB left out of older history …]",
+        ] {
+            assert!(stub_in(&json!({"command": stub})).is_some(), "{stub}");
+        }
+        assert!(
+            stub_in(&json!({"command":"set -e\n[2.1 KB left out of older history]\nexit 0"}))
+                .is_some()
+        );
+        for data in [
+            "echo '[1.7 KB left out of older history]'",
+            "grep -n \"left out of older history\" src",
+            "[some KB left out of older history]",
+            "[1.7 KB left out]",
+        ] {
+            assert_eq!(stub_in(&json!({"command": data})), None, "{data}");
+        }
     }
 }

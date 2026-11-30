@@ -1324,6 +1324,70 @@ fn responses_call(id: &str, name: &str, arguments: &str) -> (u16, String) {
 }
 
 #[test]
+fn history_stub_arguments_never_run_and_the_turn_recovers() {
+    let stub = |id: &str, size: &str| {
+        let command = format!("[{size} KB left out of older history]\nprintf ran > ran");
+        responses_call(id, "bash", &json!({ "command": command }).to_string())
+    };
+    let f = Fixture::new(
+        "responses",
+        vec![
+            stub("stub-1", "1.7"),
+            stub("stub-2", "2.3"),
+            responses_call(
+                "write-stub",
+                "write",
+                &json!({"path":"kept.txt","content":"[… 4.9 KB left out of older history …]"})
+                    .to_string(),
+            ),
+            responses_call(
+                "data",
+                "bash",
+                &json!({"command":"echo '[1.7 KB left out of older history]' > printed"})
+                    .to_string(),
+            ),
+            responses_call(
+                "fixed",
+                "bash",
+                &json!({"command":"printf ok > fixed"}).to_string(),
+            ),
+            response("RECOVERED"),
+        ],
+    );
+    fs::write(f.root.join("kept.txt"), "original").unwrap();
+    let output = f.run("", &["Run the script again."]);
+    good(&output);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("RECOVERED"));
+    assert!(!f.root.join("ran").exists());
+    assert_eq!(
+        fs::read_to_string(f.root.join("kept.txt")).unwrap(),
+        "original"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("printed")).unwrap().trim(),
+        "[1.7 KB left out of older history]"
+    );
+    assert_eq!(fs::read_to_string(f.root.join("fixed")).unwrap(), "ok");
+    let requests = f.captured();
+    assert_eq!(requests.len(), 6);
+    for (request, id) in [(1, "stub-1"), (2, "stub-2"), (3, "write-stub")] {
+        let result = requests[request]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call_output" && item["call_id"] == id)
+            .unwrap();
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .contains("is a placeholder Hibiscus puts in older history"),
+            "{result}"
+        );
+    }
+}
+
+#[test]
 fn malformed_call_gets_a_correlated_error_without_execution() {
     let f = Fixture::new(
         "responses",
@@ -1440,6 +1504,7 @@ fn repeated_successful_loopback_probes_stop_and_a_file_edit_allows_rechecking() 
                         thread::sleep(Duration::from_millis(5));
                         continue;
                     };
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();

@@ -811,6 +811,7 @@ async fn run_turns(
         emit(out, Event::MessageStarted(&user).wire()).await?;
         let mut awaiting_answer = false;
         let mut stall = super::stall::Monitor::default();
+        let mut verification = super::stall::Verification::default();
         'steps: loop {
             if *cancel.borrow() {
                 break;
@@ -825,6 +826,7 @@ async fn run_turns(
             };
             if let Some(steering) = steering {
                 stall.reset();
+                verification.reset();
                 checkpoint_request = crate::checkpoints::Request::new(&session.lock().unwrap().id);
                 let cwd = session.lock().unwrap().working_dir().to_owned();
                 let mut content = vec![Block::Text {
@@ -994,6 +996,8 @@ async fn run_turns(
                     Err("Repeated tool call did not run.".into())
                 } else if let Some(error) = diagnostic.error {
                     Err(error.into())
+                } else if let Some(stub) = super::provider::history::stub_in(&args) {
+                    Err(format!("Did not run: `{stub}` is a placeholder Hibiscus puts in older history in place of a long argument. It is not the original text. Rebuild the argument from the source files, then call the tool again.").into())
                 } else if name == "working_repository" && surface == tools::Surface::Chat {
                     let mut s = session.lock().unwrap();
                     select_working_repository(&mut s, &args)
@@ -1048,12 +1052,25 @@ async fn run_turns(
                         (true, tools::result(message, details))
                     }
                 };
-                let warned = decision == super::stall::Decision::Run
+                let observed = decision == super::stall::Decision::Run
                     && halted.is_none()
                     && !mixed_repository_call
-                    && !*cancel.borrow()
-                    && stall.observe(signature, &name, is_error, &result);
-                if warned || !diagnostic.notes.is_empty() {
+                    && !*cancel.borrow();
+                let warned = observed && stall.observe(signature, &name, is_error, &result);
+                let verdict = if observed {
+                    verification.observe(&cwd, &name, &args, is_error, &result)
+                } else {
+                    super::stall::Verdict::Quiet
+                };
+                let check_note = match verdict {
+                    super::stall::Verdict::Quiet => None,
+                    super::stall::Verdict::Note(note) => Some(note),
+                    super::stall::Verdict::Stop(status) => {
+                        halted = Some(status.clone());
+                        Some(status)
+                    }
+                };
+                if warned || check_note.is_some() || !diagnostic.notes.is_empty() {
                     let text = result["content"][0]["text"].as_str().unwrap_or("");
                     let mut with_notes = text.to_owned();
                     if !diagnostic.notes.is_empty() {
@@ -1064,6 +1081,10 @@ async fn run_turns(
                     }
                     if warned {
                         with_notes.push_str("\nThis call produced the same outcome again. Try a different approach before repeating it.");
+                    }
+                    if let Some(note) = &check_note {
+                        with_notes.push('\n');
+                        with_notes.push_str(note);
                     }
                     result["content"][0]["text"] = json!(with_notes);
                 }
