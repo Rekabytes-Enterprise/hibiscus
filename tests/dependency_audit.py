@@ -108,6 +108,13 @@ sys.exit(int(os.environ['STATUS']))
         self.assertEqual(self.invoke(data), 1)
         self.assertEqual(audit.validate_report(dict(data, settings=dict(data['settings'], ignore=['RUSTSEC-2020-0071'])), ['RUSTSEC-2020-0071']), ('a' * 40, 2))
 
+    def test_yanked_dependency_is_reported_without_an_advisory(self):
+        data = report()
+        data['warnings'] = {'yanked': [{'advisory': None, 'package': {'name': 'example', 'version': '1.2.3'}}]}
+        with self.assertRaisesRegex(ValueError, r'Yanked dependency: example 1\.2\.3'):
+            audit.validate_report(data, [])
+        self.assertEqual(self.invoke(data), 1)
+
     def test_policy_requires_specific_id_owner_reason_and_future_expiry(self):
         today = dt.date(2026, 1, 1)
         self.policy.write_text(json.dumps({'version': 1, 'exceptions': [self.entry()]}))
