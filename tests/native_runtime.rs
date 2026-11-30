@@ -1099,40 +1099,111 @@ fn project_instructions_and_skill_catalog_enter_native_prompt() {
 }
 
 #[test]
-fn web_research_uses_the_existing_shell_and_requires_source_evidence() {
+fn github_issue_inventory_has_a_direct_lookup_and_completion_rule() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let issues: Vec<_> = (1..=6)
+        .map(|id| json!({"number":id,"title":format!("Issue {id}"),"url":format!("https://github.com/example/project/issues/{id}")}))
+        .collect();
+    let answer = issues
+        .iter()
+        .map(|issue| issue["url"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // The fixture scripts the model's tool choice. This checks the shipped
+    // instructions and tool round trip with no GitHub connection.
     let f = Fixture::new(
         "responses",
         vec![
             calls(vec![(
-                "read",
-                json!({"path":"app/bundled-skills/public-research/SKILL.md"}),
+                "bash",
+                json!({"command":"./gh issue list --repo example/project --state open --json number,title,url"}),
             )]),
-            response("PUBLIC_RESEARCH"),
+            response(&answer),
         ],
     );
-    good(&f.run("", &["Find a public research report."]));
+    let gh = f.root.join("gh");
+    fs::write(
+        &gh,
+        format!("#!/bin/sh\n[ \"$*\" = 'issue list --repo example/project --state open --json number,title,url' ] || exit 1\nprintf '%s\\n' '{}'\n", json!(issues)),
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = f.run("", &["What issues are open in example/project?"]);
+    good(&output);
     let requests = f.captured();
+    assert_eq!(requests.len(), 2);
     let system = requests[0]["instructions"].as_str().unwrap();
     for guidance in [
-        "uses the existing bash tool with curl",
-        "when it is installed and the shell has network access",
-        "Open the original sources",
-        "Put direct source links beside claims they support",
+        "start with `gh issue list` through bash",
+        "account for the list limit",
+        "return the list and links and end the turn",
+        "Fetch issue bodies only when needed to answer, batching independent detail reads",
+        "Skip auth, CLI version, remote, branch, closed-issue and source checks",
+        "If the first call fails, use its error",
+        "For an explicit implementation audit, check the selected issues and relevant code",
+        "Use `gh` for direct GitHub issue lookups",
     ] {
         assert!(system.contains(guidance), "{guidance}");
     }
-    let skill = f.root.join("app/bundled-skills/public-research/SKILL.md");
-    assert!(system.contains(&skill.display().to_string()));
-    let continuation = requests[1]["input"].to_string();
-    for guidance in [
-        "Split mixed requests into separate lookups",
-        "Explicit zero matches",
-        "Change source type after two unproductive lookups",
-        "stop requests to that source",
-        "Retry a transient timeout or server error at most once",
-    ] {
-        assert!(continuation.contains(guidance), "{guidance}");
+    let result = requests[1]["input"].to_string();
+    let reply = String::from_utf8_lossy(&output.stdout);
+    for link in answer.lines() {
+        assert!(result.contains(link), "tool result is missing {link}");
+        assert!(reply.contains(link), "reply is missing {link}");
     }
+}
+
+#[test]
+fn web_research_uses_the_existing_shell_and_requires_source_evidence() {
+    const EVIDENCE: &str = "RELEASE_FIXTURE_EVIDENCE";
+    const SOURCE: &str = "https://example.org/releases/latest";
+    let f = Fixture::new(
+        "responses",
+        vec![
+            calls(vec![(
+                "bash",
+                json!({"command": "IFS= read -r url < source-url && curl -q -fsSL --noproxy '*' --connect-timeout 5 --max-time 15 --max-redirs 3 --proto '=http,https' --proto-redir '=http,https' -- \"$url\""}),
+            )]),
+            response(&format!("Release notes: {SOURCE}")),
+        ],
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(f.root.join("app/config.json")).unwrap()).unwrap();
+    let base_url = config["providers"][0]["baseUrl"].as_str().unwrap();
+    fs::write(f.root.join("source-url"), format!("{base_url}/models\n")).unwrap();
+    fs::write(
+        f.root.join("rooxcode-catalog.json"),
+        json!({"status":200,"body":{"title":EVIDENCE,"url":SOURCE}}).to_string(),
+    )
+    .unwrap();
+    let output = f.run(
+        "",
+        &["Summarize the current release notes from the public source."],
+    );
+    good(&output);
+    let requests = f.captured();
+    assert_eq!(requests.len(), 2);
+    let system = requests[0]["instructions"].as_str().unwrap();
+    for guidance in [
+        "Start directly in bash",
+        "Fetch a supplied public URL directly",
+        "publisher, official docs, dated feeds or public JSON",
+        "--connect-timeout 5 --max-time 15 --max-redirs 3",
+        "use no credentials or cookies",
+        "Batch independent fetches in one shell call",
+        "try one relevant alternative for a routine lookup",
+        "Distinguish zero matches from a failed search",
+        "supported by original sources or matching public copies",
+        "answer with direct links",
+    ] {
+        assert!(system.contains(guidance), "{guidance}");
+    }
+    assert!(!system.contains("bundled-skills/public-research"));
+    let continuation = requests[1]["input"].to_string();
+    assert!(continuation.contains(EVIDENCE), "{continuation}");
+    assert!(continuation.contains(SOURCE));
+    assert!(String::from_utf8_lossy(&output.stdout).contains(SOURCE));
     let tools = requests[0]["tools"].as_array().unwrap();
     assert!(tools.iter().any(|tool| tool["name"] == "bash"));
     assert!(!tools
@@ -1253,6 +1324,70 @@ fn responses_call(id: &str, name: &str, arguments: &str) -> (u16, String) {
 }
 
 #[test]
+fn history_stub_arguments_never_run_and_the_turn_recovers() {
+    let stub = |id: &str, size: &str| {
+        let command = format!("[{size} KB left out of older history]\nprintf ran > ran");
+        responses_call(id, "bash", &json!({ "command": command }).to_string())
+    };
+    let f = Fixture::new(
+        "responses",
+        vec![
+            stub("stub-1", "1.7"),
+            stub("stub-2", "2.3"),
+            responses_call(
+                "write-stub",
+                "write",
+                &json!({"path":"kept.txt","content":"[… 4.9 KB left out of older history …]"})
+                    .to_string(),
+            ),
+            responses_call(
+                "data",
+                "bash",
+                &json!({"command":"echo '[1.7 KB left out of older history]' > printed"})
+                    .to_string(),
+            ),
+            responses_call(
+                "fixed",
+                "bash",
+                &json!({"command":"printf ok > fixed"}).to_string(),
+            ),
+            response("RECOVERED"),
+        ],
+    );
+    fs::write(f.root.join("kept.txt"), "original").unwrap();
+    let output = f.run("", &["Run the script again."]);
+    good(&output);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("RECOVERED"));
+    assert!(!f.root.join("ran").exists());
+    assert_eq!(
+        fs::read_to_string(f.root.join("kept.txt")).unwrap(),
+        "original"
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("printed")).unwrap().trim(),
+        "[1.7 KB left out of older history]"
+    );
+    assert_eq!(fs::read_to_string(f.root.join("fixed")).unwrap(), "ok");
+    let requests = f.captured();
+    assert_eq!(requests.len(), 6);
+    for (request, id) in [(1, "stub-1"), (2, "stub-2"), (3, "write-stub")] {
+        let result = requests[request]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call_output" && item["call_id"] == id)
+            .unwrap();
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .contains("is a placeholder Hibiscus puts in older history"),
+            "{result}"
+        );
+    }
+}
+
+#[test]
 fn malformed_call_gets_a_correlated_error_without_execution() {
     let f = Fixture::new(
         "responses",
@@ -1369,6 +1504,7 @@ fn repeated_successful_loopback_probes_stop_and_a_file_edit_allows_rechecking() 
                         thread::sleep(Duration::from_millis(5));
                         continue;
                     };
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
