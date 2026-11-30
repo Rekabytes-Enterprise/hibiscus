@@ -4,6 +4,19 @@ All notable changes to Hibiscus are documented here.
 
 ## [Unreleased]
 
+## [0.4.15] - 2026-12-01
+
+### Added
+
+- Send a waiting Desktop message into the current run from the right-hand panel, or leave it queued for the next turn.
+
+### Fixed
+
+- Start public web research through Bash and curl without a separate skill read. Batch independent fetches, keep results focused on source evidence, and use one targeted fallback for routine lookups.
+- A shortened argument from older history no longer runs as a shell command or gets written to a file. Shell commands stay whole in history, and other long arguments keep their start and end.
+- A run that keeps re-checking an unchanged project after a check passed gets a note after 4 more checks and stops after 6.
+- Keep GitHub issue inventories focused on the requested list. Fetch details only when needed and reserve repository audits for questions that need code evidence.
+
 ## [0.4.14] - 2026-11-25
 
 ### Added
