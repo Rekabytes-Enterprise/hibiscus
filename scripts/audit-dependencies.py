@@ -59,10 +59,16 @@ def validate_report(report, ignored):
     warnings = report['warnings']
     if not isinstance(warnings, dict) or any(not isinstance(v, list) for v in warnings.values()):
         raise ValueError('Invalid audit warnings')
-    for entries in warnings.values():
+    for kind, entries in warnings.items():
         for item in entries:
-            if item['advisory']['id'] not in ignored:
-                raise ValueError('Unreviewed advisory warning: ' + item['advisory']['id'])
+            if kind == 'yanked':
+                package = item['package']
+                raise ValueError('Yanked dependency: %s %s' % (package['name'], package['version']))
+            advisory = item['advisory']
+            if not isinstance(advisory, dict) or not isinstance(advisory.get('id'), str):
+                raise ValueError('Audit warning has no advisory ID: ' + kind)
+            if advisory['id'] not in ignored:
+                raise ValueError('Unreviewed advisory warning: ' + advisory['id'])
     return database['last-commit'], lockfile['dependency-count']
 
 
