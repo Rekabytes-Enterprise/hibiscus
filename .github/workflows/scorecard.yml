@@ -37,7 +37,6 @@ jobs:
           persist-credentials: false
 
       - name: Analyze and publish Scorecard results
-        # Temporary: GHCR returns MANIFEST_UNKNOWN for the v2.6.0 linux/amd64 image.
         uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
         with:
           results_file: scorecard-results.json
