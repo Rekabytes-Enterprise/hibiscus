@@ -104,6 +104,18 @@ pub(crate) fn shell(script: &str) -> std::process::Command {
     command
 }
 
+pub(crate) fn verification_shell(script: &str) -> crate::Result<std::process::Command> {
+    #[cfg(unix)]
+    let mut command = std::process::Command::new("bash");
+    #[cfg(windows)]
+    let mut command = std::process::Command::new(
+        git_bash().ok_or("Grouped checks require Git Bash or WSL on Windows.")?,
+    );
+    command.args(["-c", script]);
+    crate::video_engine::prepare(&mut command);
+    Ok(command)
+}
+
 fn base_shell(script: &str) -> std::process::Command {
     #[cfg(unix)]
     {

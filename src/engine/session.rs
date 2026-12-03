@@ -305,8 +305,7 @@ impl Session {
 
     pub(super) fn check_working_dir(&self) -> Result<()> {
         if self.working_repository.as_ref().is_some_and(|repo| {
-            !repo.starts_with(&self.cwd)
-                || repo == &self.cwd
+            repo == &self.cwd
                 || repo.canonicalize().as_ref().ok() != Some(repo)
                 || !repo.join(".git").exists()
         }) {
@@ -315,26 +314,43 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn set_working_repository(&mut self, path: Option<&Path>) -> Result<()> {
+    pub(super) fn set_working_repository(
+        &mut self,
+        path: Option<&Path>,
+        user_selected: bool,
+    ) -> Result<()> {
         let repo = path
             .map(|path| -> Result<PathBuf> {
-                let path = self.cwd.join(path).canonicalize()?;
-                if path == self.cwd || !path.starts_with(&self.cwd) || !path.join(".git").exists() {
-                    return Err("Choose the root of a Git checkout inside the open folder.".into());
+                let requested = self.cwd.join(path);
+                let resolved = requested.canonicalize()?;
+                if !resolved.starts_with(&self.cwd) {
+                    if !user_selected {
+                        return Err("An external checkout needs approval. Ask the user to choose it from Working folder → Choose working repository in the composer.".into());
+                    }
+                    // A relative path or a link into a different folder must not
+                    // turn the user's selection into approval of another checkout.
+                    if !path.is_absolute() || requested.starts_with(&self.cwd)
+                        || !plain_external_path(&requested)
+                    {
+                        return Err("Choose the external Git checkout directly, using its real path without symlinks or parent traversal.".into());
+                    }
+                }
+                if resolved == self.cwd || !resolved.join(".git").exists() {
+                    return Err("Choose the root of a Git checkout.".into());
                 }
                 let mut git = std::process::Command::new("git");
                 crate::sys::own_group(&mut git);
                 let output = git
-                    .current_dir(&path)
+                    .current_dir(&resolved)
                     .env_remove("GIT_DIR")
                     .env_remove("GIT_WORK_TREE")
                     .args(["rev-parse", "--show-prefix"])
                     .output()?;
                 if !output.status.success() || !output.stdout.iter().all(u8::is_ascii_whitespace) {
-                    return Err("Choose the root of a Git checkout inside the open folder.".into());
+                    return Err("Choose the root of a Git checkout.".into());
                 }
-                crate::memory::Layout::new(&crate::paths::home()?, &path).prepare(&path)?;
-                Ok(path)
+                crate::memory::Layout::new(&crate::paths::home()?, &resolved).prepare(&resolved)?;
+                Ok(resolved)
             })
             .transpose()?;
         let previous = std::mem::replace(&mut self.working_repository, repo);
@@ -455,6 +471,39 @@ impl Session {
             }
         })
     }
+}
+
+fn plain_external_path(path: &Path) -> bool {
+    if path
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    path.ancestors().all(|ancestor| {
+        #[cfg(target_os = "macos")]
+        if [Path::new("/tmp"), Path::new("/var")].contains(&ancestor)
+            && ancestor.canonicalize().ok().as_deref()
+                == Some(
+                    Path::new("/private")
+                        .join(ancestor.file_name().unwrap())
+                        .as_path(),
+                )
+        {
+            return true; // Standard macOS aliases for temporary folders.
+        }
+        fs::symlink_metadata(ancestor).is_ok_and(|metadata| {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const REPARSE_POINT: u32 = 0x400;
+                if metadata.file_attributes() & REPARSE_POINT != 0 {
+                    return false;
+                }
+            }
+            !metadata.file_type().is_symlink()
+        })
+    })
 }
 
 #[cfg(test)]

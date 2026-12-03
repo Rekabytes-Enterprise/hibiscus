@@ -89,6 +89,25 @@ impl Fixture {
                             .lock()
                             .unwrap()
                             .push(json!({"route":route,"headers":fields}));
+                        if let Some(path) = route
+                            .strip_prefix("GET /research/")
+                            .and_then(|rest| rest.split_whitespace().next())
+                        {
+                            let (status, body) = match path {
+                                "claim" => {
+                                    (200, "Official documentation: individual jobs can be rerun.")
+                                }
+                                "blocked" => (429, "Request limited"),
+                                "unrelated" => (200, "Official documentation: manage downloads."),
+                                "alternative" => (
+                                    200,
+                                    "Official documentation: draft releases require push access.",
+                                ),
+                                _ => (404, "No matching page"),
+                            };
+                            let _ = write!(socket, "HTTP/1.1 {status} Fixture\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            continue;
+                        }
                         if route.starts_with("GET /v1/models ") {
                             let fixture: Value =
                                 fs::read(server_root.join("rooxcode-catalog.json"))
@@ -1196,6 +1215,9 @@ fn web_research_uses_the_existing_shell_and_requires_source_evidence() {
         "Distinguish zero matches from a failed search",
         "supported by original sources or matching public copies",
         "answer with direct links",
+        "Skip guessed URL variants",
+        "Reuse saved text if you need another excerpt",
+        "does not support the claim",
     ] {
         assert!(system.contains(guidance), "{guidance}");
     }
@@ -1209,6 +1231,91 @@ fn web_research_uses_the_existing_shell_and_requires_source_evidence() {
     assert!(!tools
         .iter()
         .any(|tool| matches!(tool["name"].as_str(), Some("web_search" | "web_fetch"))));
+}
+
+#[test]
+fn curl_research_fixture_reuses_sources_and_stops_after_one_fallback() {
+    const PROMPT: &str = "Verify job reruns, draft visibility, and the unsupported claim using the public fixture documents.";
+    let run = |grouped: bool| {
+        let fetch = |path: &str| {
+            format!(
+            "if curl -q -fsSL --noproxy '*' --connect-timeout 2 --max-time 5 -- \"$url/research/{path}\" > {path}.txt; then cat {path}.txt; else printf '%s\\n' 'fetch failed: {path}'; fi"
+        )
+        };
+        let commands = if grouped {
+            vec![
+                [fetch("claim"), fetch("blocked"), fetch("unrelated")].join("\n"),
+                fetch("alternative"),
+            ]
+        } else {
+            vec![
+                fetch("claim"),
+                fetch("blocked"),
+                fetch("unrelated"),
+                fetch("alternative"),
+                fetch("claim"),
+                fetch("alternative"),
+            ]
+        };
+        let shell_calls = commands.len();
+        let mut replies = commands.iter().enumerate().map(|(index, command)| responses_call(
+            &format!("research-{index}"), "bash", &json!({"command":format!("IFS= read -r url < source-url || exit 1\n{command}")}).to_string()
+        )).collect::<Vec<_>>();
+        replies.push(response("Individual jobs can be rerun (https://example.org/claim). Draft releases require push access (https://example.org/alternative). The remaining claim is unverified."));
+        let fixture = Fixture::new("responses", replies);
+        let config: Value =
+            serde_json::from_slice(&fs::read(fixture.root.join("app/config.json")).unwrap())
+                .unwrap();
+        fs::write(
+            fixture.root.join("source-url"),
+            format!(
+                "{}\n",
+                config["providers"][0]["baseUrl"]
+                    .as_str()
+                    .unwrap()
+                    .trim_end_matches("/v1")
+            ),
+        )
+        .unwrap();
+        let start = Instant::now();
+        let output = fixture.run("", &[PROMPT]);
+        let elapsed = start.elapsed();
+        good(&output);
+        let requests = fixture.captured();
+        let history = requests.last().unwrap()["input"].to_string();
+        for signal in [
+            "individual jobs can be rerun",
+            "fetch failed: blocked",
+            "manage downloads",
+            "draft releases require push access",
+        ] {
+            assert!(history.contains(signal), "{signal}: {history}");
+        }
+        let reply = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            reply.contains("https://example.org/claim")
+                && reply.contains("https://example.org/alternative")
+                && reply.contains("unverified")
+        );
+        let network_calls = fixture
+            .headers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| {
+                entry["route"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("GET /research/")
+            })
+            .count();
+        eprintln!("grouped={grouped}: {shell_calls} shell calls, {} model requests, {network_calls} fetches, {elapsed:?}", requests.len());
+        (shell_calls, requests.len(), network_calls)
+    };
+    // The provider scripts both schedules. Real curl and the harness execute
+    // them, but model adherence and token usage need a separate live run.
+    assert_eq!(run(false), (6, 7, 6));
+    assert_eq!(run(true), (2, 3, 4));
 }
 
 #[test]
@@ -1803,6 +1910,78 @@ fn implementation_phase_requires_verified_running_code() {
                 completion.contains("entryPoint, failurePath"),
                 "{completion}"
             );
+        }
+    }
+}
+
+#[test]
+fn grouped_verification_uses_only_fresh_checks_that_passed() {
+    let call = |id, name, args: Value| responses_call(id, name, &args.to_string());
+    for (case, failure, stale, passing) in [
+        (
+            "all",
+            Some("if sh entry.sh bad; then exit 1; else test \"$?\" = 3; fi"),
+            false,
+            true,
+        ),
+        ("missing", None, false, false),
+        (
+            "masked",
+            Some("false | true\nprintf 'should not run'"),
+            false,
+            false,
+        ),
+        ("stale", Some("true"), true, false),
+    ] {
+        let mut checks =
+            json!({"unit":"test -f entry.sh", "entryPoint":"test \"$(sh entry.sh ok)\" = ready"});
+        if let Some(failure) = failure {
+            checks["failurePath"] = json!(failure);
+        }
+        let mut replies = vec![
+            call(
+                "plan",
+                "goal",
+                json!({"action":"set","scope":"CLI feature","steps":["Verify the entry point"]}),
+            ),
+            call("group", "bash", json!({"checks":checks})),
+        ];
+        if stale {
+            replies.push(call(
+                "edit",
+                "edit",
+                json!({"path":"entry.sh","oldText":"printf ready","newText":"printf changed"}),
+            ));
+        }
+        replies.extend([
+            call("done", "goal", json!({"action":"complete","id":1,"evidence":{"unit":"group","entryPoint":"group","failurePath":"group"}})),
+            response("GROUPED_REPORT"),
+        ]);
+        let fixture = Fixture::new("responses", replies);
+        fs::write(
+            fixture.root.join("entry.sh"),
+            "if [ \"$1\" = ok ]; then printf ready; else exit 3; fi\n",
+        )
+        .unwrap();
+        good(&fixture.run("", &["Verify the CLI in one grouped shell call."]));
+        let requests = fixture.captured();
+        assert_eq!(requests.len(), if stale { 5 } else { 4 }, "{case}");
+        let completion = requests.last().unwrap()["input"].to_string();
+        if passing {
+            assert!(completion.contains("1/1 steps completed"), "{completion}");
+        } else {
+            assert!(
+                completion.contains(if stale {
+                    "unit, entryPoint, failurePath"
+                } else {
+                    "fresh successful checks for failurePath"
+                }),
+                "{case}: {completion}"
+            );
+        }
+        if case == "masked" {
+            assert!(completion.contains("failurePath: failed"));
+            assert!(!completion.contains("should not run\\n"));
         }
     }
 }
