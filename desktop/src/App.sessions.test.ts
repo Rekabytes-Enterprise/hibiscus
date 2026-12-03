@@ -5,6 +5,8 @@ import App from "./App.svelte";
 
 const tauri = vi.hoisted(() => ({
   invoke: vi.fn(),
+  ask: vi.fn(async () => true),
+  pickFolder: vi.fn<() => Promise<string | null>>(async () => null),
   events: new Map<string, (event: { payload: unknown }) => void>(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: tauri.invoke, convertFileSrc: (path: string) => path }));
@@ -15,9 +17,64 @@ vi.mock("@tauri-apps/api/event", () => ({
   },
 }));
 vi.mock("@tauri-apps/api/path", () => ({ homeDir: async () => "/work" }));
-vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: async () => true, open: async () => null }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: tauri.ask, open: tauri.pickFolder }));
 vi.mock("./lib/About.svelte", () => ({ default: () => {} }));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: async () => null }));
+
+it("changes a chat's checkout only after the user confirms the path", async () => {
+  localStorage.setItem("hibiscus.ownProvider", "1");
+  const external = "/tmp/fixture/checkout";
+  const commands: { type: string; path?: string }[] = [];
+  let sequence = 0;
+  let workingDirectory: string | undefined;
+  tauri.pickFolder.mockResolvedValue(external);
+  tauri.ask.mockResolvedValueOnce(false);
+  tauri.invoke.mockImplementation(async (name: string, args?: { command?: { type: string; path?: string } }) => {
+    if (name === "open_project") return false;
+    if (name === "sessions" || name === "wsl_distros" || name === "canvas_styles") return [];
+    if (name === "send" && args?.command) {
+      const command = args.command;
+      commands.push(command);
+      if (command.type === "set_working_repository") workingDirectory = command.path;
+      const id = `desktop-checkout-test-${++sequence}`;
+      tauri.events.get("engine")?.({ payload: { type: "response", id, success: true,
+        data: { workingDirectory, hasAccess: true, messages: [], models: [], levels: [] },
+      } });
+      return id;
+    }
+    return null;
+  });
+  const target = document.createElement("div");
+  document.body.append(target);
+  const app = mount(App, { target });
+  async function chooseCheckout() {
+    const menu = () => target.querySelector<HTMLButtonElement>('button[aria-label="Working folder"]');
+    await vi.waitFor(() => expect(menu()?.disabled).toBe(false));
+    menu()?.click();
+    await vi.waitFor(() => {
+      const option = [...target.querySelectorAll<HTMLButtonElement>('button[role="menuitemradio"]')]
+        .find((button) => button.textContent?.includes("Choose working repository"));
+      expect(option).toBeDefined();
+      option?.click();
+    });
+  }
+  try {
+    await chooseCheckout();
+    await vi.waitFor(() => expect(tauri.ask).toHaveBeenCalledWith(expect.stringContaining(external), expect.anything()));
+    expect(commands.some(({ type }) => type === "set_working_repository")).toBe(false);
+    await chooseCheckout();
+    await vi.waitFor(() => {
+      expect(commands).toContainEqual({ type: "set_working_repository", path: external });
+      expect(target.querySelector(`button[title="Working folder: ${external}"]`)).not.toBeNull();
+    });
+  } finally {
+    tauri.pickFolder.mockReset();
+    tauri.ask.mockClear();
+    await unmount(app);
+    target.remove();
+    localStorage.clear();
+  }
+});
 
 it("replaces the open session before deleting it and can then resume another", async () => {
   localStorage.setItem("hibiscus.ownProvider", "1");

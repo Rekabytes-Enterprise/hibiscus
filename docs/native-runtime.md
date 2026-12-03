@@ -194,6 +194,8 @@ From v0.3.27, legacy configs containing `codexContextWindow` start automatically
 
 New sessions use a versioned Hibiscus JSONL format in `sessions/`. Resume and session selection stay scoped to the current canonical workspace. Interrupted native tool calls receive an explicit unknown-outcome result on resume; they are never re-executed automatically. An original Pi session is rejected rather than interpreted as native history. There is no automatic Pi session or credential importer in this version. Existing files outside Hibiscus remain untouched.
 
+In Desktop, **Working folder → Choose working repository** can switch an idle chat to a Git checkout, including a temporary checkout outside the open folder. The dialog shows the full path for approval. The chat stays with its original folder while commands, project instructions, batch edits and checkpoints use the selected checkout. To use an external checkout, select its real root directly. The agent can select a checkout within the open folder, but switching to an external one requires the picker.
+
 Compaction stores a private copy of the previous JSONL under `archives/`, then replaces active context with the summary. Archives do not appear as duplicate live sessions. If summarization fails or is cancelled, active history is unchanged. Archives may contain private conversations and file contents; do not publish them.
 
 Persistent memory is grouped under the Hibiscus home, normally `~/.hibiscus`:
@@ -233,6 +235,8 @@ The native registry owns `read`, `write`, `edit`, `bash` and `goal`. Tool argume
 Read accepts UTF-8 regular files up to 16 MiB and returns bounded line ranges. Write replaces file contents atomically. Edit requires exactly one occurrence of `oldText`, preserves file mode and returns a diff only after writing. Bash uses a process group, a maximum 600-second timeout and bounded stdout/stderr. Cancellation kills the group before reporting settlement. Goal tracks an explicit numbered checklist.
 
 Native `write`/`edit` also capture covered workspace files before mutation. `checkpoint_history`, `checkpoint_diff`, `checkpoint_restore` and `checkpoint_prune` manage per-request recovery while preserving existing user work and Git state. Shell/extension changes and excluded paths are outside that guarantee. [Checkpoint coverage and recovery](checkpoints.md).
+
+For a phased goal, one foreground `bash` call can send a `checks` object with `unit`, `entryPoint` and `failurePath` commands. Hibiscus executes each command in its own strict Bash invocation and records its result under one call ID. Write the failure-path command as an assertion of the expected failure so the check exits zero when it passes. Use that call ID for each passing category. Separate foreground shell calls remain valid evidence. On Windows, grouped checks use Git Bash or the selected WSL distro.
 
 Native tools execute directly, including shell commands in interactive and piped modes. There is no approval prompt or enable/disable setting. Old `approval.json` files are ignored and left untouched. Argument validation, timeouts, cancellation and the complete-provider-response requirement still apply. Tools are not sandboxed. Provider/configuration errors remain recoverable in interactive chat; one-shot/piped failures exit nonzero.
 

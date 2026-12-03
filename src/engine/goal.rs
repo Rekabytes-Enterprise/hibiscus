@@ -3,7 +3,7 @@ use super::session::Message;
 use crate::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -41,7 +41,7 @@ pub(super) fn definition(verification_pending: bool) -> Value {
     if verification_pending {
         definition["parameters"]["properties"]["evidence"] = json!({
             "type":"object",
-            "description":"Three successful foreground bash call IDs. entryPoint runs the real feature. failurePath checks an expected failure.",
+            "description":"Foreground bash call IDs. The same ID may cover multiple categories only when bash checks reports each of them passed. entryPoint runs the real feature. failurePath asserts an expected failure.",
             "properties":{"unit":{"type":"string"},"entryPoint":{"type":"string"},"failurePath":{"type":"string"}},
             "required":["unit","entryPoint","failurePath"],
             "additionalProperties":false
@@ -67,16 +67,7 @@ fn verify(evidence: Evidence, history: &[Message]) -> Result<Value> {
         ("entryPoint", evidence.entry_point),
         ("failurePath", evidence.failure_path),
     ];
-    let mut distinct = HashSet::new();
-    if refs
-        .iter()
-        .any(|(_, id)| id.is_empty() || id.len() > 256 || !distinct.insert(id.as_str()))
-    {
-        return Err(
-            "Provide three distinct call IDs for unit, entryPoint, and failurePath checks.".into(),
-        );
-    }
-    let mut valid = HashSet::new();
+    let mut valid = HashMap::new();
     for message in history.iter().rev() {
         match message {
             Message::User { .. } => break,
@@ -94,23 +85,36 @@ fn verify(evidence: Evidence, history: &[Message]) -> Result<Value> {
                 tool_call_id,
                 tool_name,
                 details,
-                is_error: false,
+                is_error,
                 ..
             } if tool_name == "bash"
-                && details["exitCode"].as_i64() == Some(0)
-                && details["reportedCrash"] != true =>
+                && (details["verificationChecks"].is_object()
+                    || (!is_error
+                        && details["exitCode"].as_i64() == Some(0)
+                        && details["reportedCrash"] != true)) =>
             {
-                valid.insert(tool_call_id.as_str());
+                valid.entry(tool_call_id.as_str()).or_insert(details);
             }
             _ => {}
         }
     }
     let missing = refs
         .iter()
-        .filter_map(|(kind, id)| (!valid.contains(id.as_str())).then_some(*kind))
+        .filter_map(|(kind, id)| {
+            let passed = !id.is_empty()
+                && id.len() <= 256
+                && valid.get(id.as_str()).is_some_and(|details| {
+                    if let Some(checks) = details["verificationChecks"].as_object() {
+                        checks.get(*kind).and_then(Value::as_bool) == Some(true)
+                    } else {
+                        refs.iter().filter(|(_, reference)| reference == id).count() == 1
+                    }
+                });
+            (!passed).then_some(*kind)
+        })
         .collect::<Vec<_>>();
     if !missing.is_empty() {
-        return Err(format!("Phase still unverified. Run successful foreground checks for {} after the latest edit, then cite their call IDs.", missing.join(", ")).into());
+        return Err(format!("Phase still unverified. Supply fresh successful checks for {}. Keep the existing valid call IDs for the other categories.", missing.join(", ")).into());
     }
     Ok(json!({"unit":refs[0].1, "entryPoint":refs[1].1, "failurePath":refs[2].1}))
 }

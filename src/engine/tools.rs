@@ -14,11 +14,12 @@ use tokio::{process::Command, sync::watch};
 fn bash(shell: String) -> Value {
     let mut properties = json!({"command":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":600},"description":{"type":"string","maxLength":200,"description":"A few words on what the command does, shown to the user, such as \"Run the tests\"."}});
     let mut description = shell;
+    properties["checks"] = json!({"type":"object","description":"Instead of command, run named foreground verification checks separately under one timeout. Each command must propagate failure. For failurePath, assert the expected failure so the assertion exits zero.","properties":{"unit":{"type":"string"},"entryPoint":{"type":"string"},"failurePath":{"type":"string"}},"additionalProperties":false});
     if jobs() {
         properties["background"] = json!({"type":"boolean","description":"Start it as a background job and return at once. Use it for long commands such as a render, a test suite or a watcher, then check on it with the job tool."});
         description.push_str("\nSet background for commands that run long; they keep running between tool calls and show in the app's Background tasks pane.");
     }
-    json!({"name":"bash","description":description,"parameters":{"type":"object","properties":properties,"required":["command"],"additionalProperties":false}})
+    json!({"name":"bash","description":description,"parameters":{"type":"object","properties":properties,"oneOf":[{"required":["command"]},{"required":["checks"]}],"additionalProperties":false}})
 }
 
 /// Background jobs need the desktop app, which shows them and stops them on quit.
@@ -168,12 +169,33 @@ struct Edit {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Bash {
-    command: String,
+    command: Option<String>,
+    checks: Option<Checks>,
     timeout: Option<u64>,
     /// A few words for the user, shown as the command's label.
     description: Option<String>,
     /// Desktop only: run it as a background job and return at once.
     background: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Checks {
+    unit: Option<String>,
+    entry_point: Option<String>,
+    failure_path: Option<String>,
+}
+
+impl Checks {
+    fn commands(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("unit", &self.unit),
+            ("entryPoint", &self.entry_point),
+            ("failurePath", &self.failure_path),
+        ]
+        .into_iter()
+        .filter_map(|(category, command)| Some((category, command.as_deref()?)))
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -400,14 +422,26 @@ pub fn validate(name: &str, args: &Value, surface: Surface) -> Result<()> {
         }
         "bash" => {
             let a: Bash = serde_json::from_value(args.clone())?;
-            if a.command.trim().is_empty()
-                || a.command.len() > 65536
+            let valid = |command: &str| !command.trim().is_empty() && command.len() <= 65536;
+            let valid_input = match (&a.command, &a.checks) {
+                (Some(command), None) => valid(command),
+                (None, Some(checks)) => {
+                    a.background != Some(true)
+                        && checks.commands().next().is_some()
+                        && checks.commands().all(|(_, command)| valid(command))
+                }
+                _ => false,
+            };
+            if !valid_input
                 || !(1..=600).contains(&a.timeout.unwrap_or(120))
                 || a.description
                     .as_ref()
                     .is_some_and(|d| d.chars().count() > 200)
             {
-                return Err("Invalid command or timeout".into());
+                return Err(
+                    "Provide a command or one or more foreground checks, with a valid timeout."
+                        .into(),
+                );
             }
             if a.background == Some(true) && !jobs() {
                 return Err("Background jobs need the desktop app".into());
@@ -667,44 +701,56 @@ pub async fn execute(
         }
         "bash" => {
             let a: Bash = serde_json::from_value(args.clone())?;
+            let timeout = Duration::from_secs(a.timeout.unwrap_or(120));
+            if let Some(checks) = a.checks {
+                let start = std::time::Instant::now();
+                let mut text = String::new();
+                let mut evidence = serde_json::Map::new();
+                let mut failed = false;
+                for (category, command) in checks.commands() {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        text.push_str("Verification timed out before all checks ran.\n");
+                        failed = true;
+                        break;
+                    }
+                    let script = format!("set -e -o pipefail\n{command}");
+                    let output = run_shell(cwd, &script, remaining, cancel, true).await;
+                    if *cancel.borrow() {
+                        return Err("Verification cancelled".into());
+                    }
+                    let (passed, outcome) = match output {
+                        Ok(output) => {
+                            let outcome = shell_text(&output);
+                            (output.status.success() && hidden_failure(&outcome).is_none(), outcome)
+                        }
+                        Err(error) => (false, error.to_string()),
+                    };
+                    evidence.insert(category.into(), json!(passed));
+                    failed |= !passed;
+                    use std::fmt::Write as _;
+                    let _ = writeln!(text, "{category}: {}\n{}", if passed { "passed" } else { "failed" }, bounded(&outcome, 4096).0.trim_end());
+                }
+                let mut grouped = result(text, json!({"verificationChecks": evidence}));
+                grouped["isError"] = json!(failed);
+                return Ok(grouped);
+            }
+            let command = a.command.ok_or("Provide a shell command")?;
             if a.background == Some(true) {
                 let label = a
                     .description
                     .as_deref()
                     .map(str::trim)
                     .filter(|d| !d.is_empty())
-                    .unwrap_or_else(|| a.command.lines().next().unwrap_or("").trim());
-                let id = crate::jobs::start(cwd, &a.command, label)?;
+                    .unwrap_or_else(|| command.lines().next().unwrap_or("").trim());
+                let id = crate::jobs::start(cwd, &command, label)?;
                 return Ok(result(
                     format!("Started background job {id}. It keeps running; check it with the job tool (output, id {id})."),
                     json!({ "job": id }),
                 ));
             }
-            // In a WSL-connected folder the command runs in that distro; `wsl`
-            // kills its Linux process group when dropped, after the run.
-            let wsl = crate::wsl::distro_for(cwd).map(crate::wsl::Run::new);
-            let cmd = match &wsl {
-                Some(run) => Command::from(run.command(cwd, &a.command)?),
-                None => {
-                    let mut cmd = Command::from(crate::sys::shell(&a.command));
-                    cmd.current_dir(cwd);
-                    cmd
-                }
-            };
-            let output = crate::process::run(
-                cmd,
-                None,
-                Duration::from_secs(a.timeout.unwrap_or(120)),
-                cancel,
-            )
-            .await;
-            drop(wsl);
-            let output = output?;
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            let output = run_shell(cwd, &command, timeout, cancel, false).await?;
+            let text = shell_text(&output);
             if !output.status.success() {
                 return Err(ShellExit {
                     status: output.status,
@@ -719,7 +765,7 @@ pub async fn execute(
             let mut details = json!({"exitCode":output.status.code()});
             if crash.is_some() {
                 details["reportedCrash"] = json!(true);
-            } else if super::local_http_check::is_probe(&a.command) {
+            } else if super::local_http_check::is_probe(&command) {
                 details["localHttpCheck"] = json!(true);
             }
             let text = match crash {
@@ -1087,6 +1133,40 @@ fn bounded(text: &str, max: usize) -> (String, bool) {
         end -= 1;
     }
     (text[..end].into(), end < text.len())
+}
+
+async fn run_shell(
+    cwd: &Path,
+    script: &str,
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    verification: bool,
+) -> Result<crate::process::Output> {
+    // Keep the WSL process group until the command completes or is cancelled.
+    let wsl = crate::wsl::distro_for(cwd).map(crate::wsl::Run::new);
+    let cmd = match &wsl {
+        Some(run) => Command::from(run.command(cwd, script)?),
+        None => {
+            let mut cmd = Command::from(if verification {
+                crate::sys::verification_shell(script)?
+            } else {
+                crate::sys::shell(script)
+            });
+            cmd.current_dir(cwd);
+            cmd
+        }
+    };
+    let output = crate::process::run(cmd, None, timeout, cancel).await;
+    drop(wsl);
+    Ok(output?)
+}
+
+fn shell_text(output: &crate::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
 }
 
 /// The error line of a Python or Node.js crash in a script's output, such as

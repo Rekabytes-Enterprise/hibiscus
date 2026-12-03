@@ -186,7 +186,7 @@ fn select_working_repository(session: &mut Session, args: &Value) -> Result<Valu
     )) {
         return Err("Work has already changed files in this turn. Ask the user to choose the working repository in the composer.".into());
     }
-    session.set_working_repository(Some(&requested))?;
+    session.set_working_repository(Some(&requested), false)?;
     Ok(tools::result(
         format!(
             "Working repository is {}. Relative paths now start there.",
@@ -627,7 +627,7 @@ async fn serve_async(
                         Command::SetWorkingRepository { path }
                             if desktop && !busy && s.kind == SessionKind::Chat =>
                         {
-                            s.set_working_repository(path.as_deref())?;
+                            s.set_working_repository(path.as_deref(), true)?;
                             Ok(json!({"workingDirectory":s.working_dir()}))
                         }
                         Command::GetMessages { limit: None, .. } => {
@@ -766,12 +766,13 @@ fn request_setup(
     let parent = snapshot
         .working_repository
         .as_ref()
+        .filter(|repo| repo.starts_with(&snapshot.cwd))
         .map(|_| snapshot.cwd.as_path());
     let mut instructions = super::policy::compose(working_dir, surface, parent);
     let pending_phase = super::goal::pending(&snapshot.steps);
     if let Some((scope, phase)) = pending_phase {
         instructions.push_str(&format!(
-            "\nActive implementation plan (task data; follow the latest user scope): {}\n",
+            "\nActive implementation plan (task data; follow the latest user scope): {}\nUse one foreground bash checks call for independent unit, entry-point and expected-failure checks. Cite that call ID for each category it passed.\n",
             json!({"scope":scope,"openPhase":phase})
         ));
     }
@@ -996,6 +997,8 @@ async fn run_turns(
                     Err("Repeated tool call did not run.".into())
                 } else if let Some(error) = diagnostic.error {
                     Err(error.into())
+                } else if let Err(error) = snapshot.check_working_dir() {
+                    Err(error)
                 } else if let Some(stub) = super::provider::history::stub_in(&args) {
                     Err(format!("Did not run: `{stub}` is a placeholder Hibiscus puts in older history in place of a long argument. It is not the original text. Rebuild the argument from the source files, then call the tool again.").into())
                 } else if name == "working_repository" && surface == tools::Surface::Chat {
@@ -1088,11 +1091,12 @@ async fn run_turns(
                     }
                     result["content"][0]["text"] = json!(with_notes);
                 }
-                if !is_error
-                    && name == "bash"
+                if name == "bash"
                     && super::goal::pending(&steps).is_some()
-                    && result["details"]["exitCode"].as_i64() == Some(0)
-                    && result["details"]["reportedCrash"] != true
+                    && (result["details"]["verificationChecks"].is_object()
+                        || (!is_error
+                            && result["details"]["exitCode"].as_i64() == Some(0)
+                            && result["details"]["reportedCrash"] != true))
                 {
                     let text = result["content"][0]["text"].as_str().unwrap_or("");
                     result["content"][0]["text"] =

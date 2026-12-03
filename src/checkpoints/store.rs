@@ -2,6 +2,8 @@ use super::*;
 use crate::sys::OpenOptionsExt;
 use std::collections::BTreeSet;
 
+const BATCH_WORKSPACE_REQUIRED: &str = "Batch edits require a checkpointed workspace path. In Desktop, choose the target Git checkout from Working folder → Choose working repository. In the terminal, open Hibiscus in that checkout.";
+
 pub(super) struct Store {
     workspace: PathBuf,
     home: PathBuf,
@@ -77,12 +79,9 @@ impl Store {
     }
     pub(super) fn batch_target(&self, path: &Path) -> Result<(PathBuf, String)> {
         let target = files::target(&self.workspace, path)?;
-        self.covered(&target)?
-            .ok_or("Batch edits require a checkpointed workspace path")?;
+        self.covered(&target)?.ok_or(BATCH_WORKSPACE_REQUIRED)?;
         let canonical = target.canonicalize()?;
-        let relative = self
-            .covered(&canonical)?
-            .ok_or("Batch edits require a checkpointed workspace path")?;
+        let relative = self.covered(&canonical)?.ok_or(BATCH_WORKSPACE_REQUIRED)?;
         Ok((canonical, relative.0))
     }
 
@@ -205,7 +204,7 @@ impl Store {
         let target = files::target(&self.workspace, path)?;
         let relative = self.covered(&target)?;
         if require_coverage && relative.is_none() {
-            return Err("Batch edits require a checkpointed workspace path".into());
+            return Err(BATCH_WORKSPACE_REQUIRED.into());
         }
         let _lock = self.lock()?;
         let (current, original) = files::read(&target)?;

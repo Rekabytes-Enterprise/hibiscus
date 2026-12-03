@@ -4,6 +4,14 @@ All notable changes to Hibiscus are documented here.
 
 ## [Unreleased]
 
+## [0.4.17] - 2026-12-03
+
+### Fixed
+
+- Record separately executed unit, entry-point, and expected-failure checks from one shell tool call so an implementation phase can reuse their evidence.
+- Switch a Desktop chat to a Git checkout outside its original folder through the working-folder picker and keep checkpointed batch edits scoped to the selected checkout.
+- Reuse issue and page evidence during Bash and curl research, follow official documentation links, and stop routine lookups after one relevant fallback.
+
 ## [0.4.16] - 2026-12-01
 
 ### Fixed

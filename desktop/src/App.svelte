@@ -538,8 +538,7 @@
     const parent = folder;
     const path = await pickFolder({ directory: true, multiple: false, defaultPath: workdir ?? parent });
     if (typeof path !== "string" || path === workdir || sessionFile !== current || folder !== parent || opening || chat.running) return;
-    if (workingDirectory && workingDirectory !== parent &&
-      !await ask(`Continue this chat in ${name(path)}?`, { title: "Switch working repository?", okLabel: "Switch repository" })) return;
+    if (!await ask(`Continue this chat in ${path}? Future commands and edit checkpoints will use this checkout.`, { title: "Switch working repository?", okLabel: "Switch repository" })) return;
     if (sessionFile !== current || folder !== parent || opening || chat.running) return;
     try {
       const previous = workdir;
