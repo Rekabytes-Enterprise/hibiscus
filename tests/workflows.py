@@ -22,7 +22,7 @@ TARGETS = {
     'linux_x64': ('x86_64-unknown-linux-musl', 'ubuntu-latest'),
     'linux_arm64': ('aarch64-unknown-linux-musl', 'ubuntu-latest'),
     'macos_x64': ('x86_64-apple-darwin', 'macos-15-intel'),
-    'macos_arm64': ('aarch64-apple-darwin', 'macos-15'),
+    'macos_arm64': ('aarch64-apple-darwin', 'macos-15-intel'),
 }
 
 
@@ -370,6 +370,30 @@ class DesktopReleasePolicy(unittest.TestCase):
         self.assertNotIn('gh release create', publisher)
         self.assertNotIn('actions/checkout@', publisher)
         self.assertLess(publisher.index('test "$draft" = true'), publisher.index('gh release upload'))
+        self.assertLess(publisher.index('Wait for the CLI release draft'), publisher.index('actions/download-artifact@'))
+
+    def test_desktop_publisher_exits_when_the_cli_workflow_fails(self):
+        workflow = ROOT / '.github/workflows/release-desktop.yml'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gh = root / 'gh'
+            gh.write_text('''#!/bin/bash
+case "$1 $2" in
+  'release view') [ -n "$DRAFT" ] && printf '%s\\n' "$DRAFT" ;;
+  'run list') test "$*" = 'run list --workflow release.yml --branch v1.2.3 --commit source-sha --event push --limit 1 --json status,conclusion --jq .[0] | select(.status == "completed" and .conclusion != "success") | .conclusion' || exit 2
+              printf '%s\\n' failure ;;
+  *) exit 2 ;;
+esac
+''')
+            gh.chmod(0o755)
+            wait = shell(workflow, 'Wait for the CLI release draft')
+            env = {'PATH': f'{root}{os.pathsep}{os.environ["PATH"]}',
+                   'RELEASE_TAG': 'v1.2.3', 'GITHUB_SHA': 'source-sha'}
+            result = run(wait, root, dict(env, DRAFT=''))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('CLI release ended with failure', result.stdout)
+            self.assertEqual(run(wait, root, dict(env, DRAFT='true')).returncode, 0)
+            self.assertEqual(run(wait, root, dict(env, DRAFT='false')).returncode, 1)
 
     def test_app_version_follows_the_release_version(self):
         config = json.loads((ROOT / 'desktop/src-tauri/tauri.conf.json').read_text())

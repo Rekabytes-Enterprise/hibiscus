@@ -132,6 +132,53 @@ fn serve(listener: TcpListener, stop: Arc<AtomicBool>, catalog: PathBuf) {
                     );
                     return;
                 }
+                if latest.contains("BIND_EXTERNAL_FIXTURE") {
+                    tool_reply(
+                        &mut socket,
+                        "external-bind",
+                        "working_repository",
+                        json!({"path":catalog.with_file_name("external-checkout")}),
+                    );
+                    return;
+                }
+                if latest.contains("BATCH_EXTERNAL_FIXTURE") {
+                    let path = catalog.with_file_name("external-checkout").join("file.txt");
+                    tool_reply(
+                        &mut socket,
+                        "external-batch",
+                        "batch_edit",
+                        json!({"edits":[
+                            {"path":path,"oldText":"one","newText":"first"},
+                            {"path":path,"oldText":"two","newText":"second"}
+                        ]}),
+                    );
+                    return;
+                }
+                if latest.contains("VERIFY_EXTERNAL_DIRECTORY") {
+                    let instructions = request["instructions"].as_str().unwrap();
+                    assert!(instructions.contains("EXTERNAL_CHECKOUT_RULE"));
+                    assert!(!instructions.contains("OPEN_FOLDER_RULE"));
+                    tool_reply(
+                        &mut socket,
+                        "external-directory",
+                        "bash",
+                        json!({"command":"git rev-parse --show-toplevel"}),
+                    );
+                    return;
+                }
+                if let Some(checkpoint) = latest
+                    .split("RESTORE_EXTERNAL_FIXTURE ")
+                    .nth(1)
+                    .and_then(|text| text.split_ascii_whitespace().next())
+                {
+                    tool_reply(
+                        &mut socket,
+                        "external-restore",
+                        "checkpoint_restore",
+                        json!({"checkpoint":checkpoint}),
+                    );
+                    return;
+                }
                 if input.last().is_some_and(|last| last["call_id"] == "bind") {
                     assert!(latest.contains("Working repository is"), "{latest}");
                     assert_project_instructions(&request);
@@ -264,13 +311,18 @@ fn prompt(engine: &mut Engine, text: &str) -> String {
 }
 
 fn ask(engine: &mut Engine, command: Value) -> Value {
+    let event = rpc_response(engine, command);
+    assert_eq!(event["success"], true, "{event}");
+    event["data"].clone()
+}
+
+fn rpc_response(engine: &mut Engine, command: Value) -> Value {
     let id = engine.send(command).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(event) = engine.next_event(Duration::from_millis(100)).unwrap() {
             if event["type"] == "response" && event["id"] == id.as_str() {
-                assert_eq!(event["success"], true, "{event}");
-                return event["data"].clone();
+                return event;
             }
         }
         assert!(Instant::now() < deadline, "no response for {id}");
@@ -707,6 +759,89 @@ fn desktop_api_runs_engines_per_workspace_saves_keys_and_aborts() {
         "{events}"
     );
     assert!(!events.contains("DESKTOP_REPLY"), "{events}");
+    scoped.shutdown();
+
+    let external = root.join("external-checkout");
+    fs::create_dir(&external).unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(&external)
+        .args(["init", "--quiet"])
+        .status()
+        .unwrap()
+        .success());
+    fs::write(external.join("AGENTS.md"), "EXTERNAL_CHECKOUT_RULE").unwrap();
+    fs::write(external.join("file.txt"), "one two").unwrap();
+    fs::write(a.join("file.txt"), "keep this").unwrap();
+    let mut scoped = Engine::start(Start::New, &a).unwrap();
+    assert!(
+        prompt(&mut scoped, "BIND_EXTERNAL_FIXTURE").contains("external checkout needs approval")
+    );
+    assert!(prompt(&mut scoped, "BATCH_EXTERNAL_FIXTURE").contains("Choose working repository"));
+    assert_eq!(
+        fs::read_to_string(external.join("file.txt")).unwrap(),
+        "one two"
+    );
+    let bad = rpc_response(
+        &mut scoped,
+        json!({"type":"set_working_repository","path":external.join("AGENTS.md")}),
+    );
+    assert_eq!(bad["success"], false);
+    #[cfg(unix)]
+    {
+        let link = a.join("linked-checkout");
+        std::os::unix::fs::symlink(&external, &link).unwrap();
+        let rejected = rpc_response(
+            &mut scoped,
+            json!({"type":"set_working_repository","path":link}),
+        );
+        assert_eq!(rejected["success"], false);
+    }
+    assert_eq!(
+        ask(&mut scoped, json!({"type":"get_state"}))["workingDirectory"],
+        json!(a)
+    );
+    assert_eq!(
+        ask(
+            &mut scoped,
+            json!({"type":"set_working_repository","path":external})
+        )["workingDirectory"],
+        json!(external)
+    );
+    assert!(prompt(&mut scoped, "VERIFY_EXTERNAL_DIRECTORY").contains("external-checkout"));
+    let events = prompt(&mut scoped, "BATCH_EXTERNAL_FIXTURE");
+    let checkpoint = events
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find_map(|event| {
+            event["result"]["details"]["checkpoint"]["checkpoint"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .expect(&events);
+    assert_eq!(
+        fs::read_to_string(external.join("file.txt")).unwrap(),
+        "first second"
+    );
+    let state = ask(&mut scoped, json!({"type":"get_state"}));
+    scoped.shutdown();
+    let mut scoped = Engine::start(
+        Start::Selected(PathBuf::from(state["sessionFile"].as_str().unwrap())),
+        &a,
+    )
+    .unwrap();
+    assert_eq!(
+        ask(&mut scoped, json!({"type":"get_state"}))["workingDirectory"],
+        json!(external)
+    );
+    prompt(
+        &mut scoped,
+        &format!("RESTORE_EXTERNAL_FIXTURE {checkpoint} done"),
+    );
+    assert_eq!(
+        fs::read_to_string(external.join("file.txt")).unwrap(),
+        "one two"
+    );
+    assert_eq!(fs::read_to_string(a.join("file.txt")).unwrap(), "keep this");
     scoped.shutdown();
 
     verify_context_switching(&root, &home);

@@ -4,6 +4,21 @@ All notable changes to Hibiscus are documented here.
 
 ## [Unreleased]
 
+## [0.4.17] - 2026-12-03
+
+### Fixed
+
+- Record separately executed unit, entry-point, and expected-failure checks from one shell tool call so an implementation phase can reuse their evidence.
+- Switch a Desktop chat to a Git checkout outside its original folder through the working-folder picker and keep checkpointed batch edits scoped to the selected checkout.
+- Reuse issue and page evidence during Bash and curl research, follow official documentation links, and stop routine lookups after one relevant fallback.
+
+## [0.4.16] - 2026-12-01
+
+### Fixed
+
+- Build the Apple Silicon CLI archive on an Intel macOS runner to avoid competing with the native Desktop build for ARM64 runner capacity. Desktop uploads report a failed CLI release as soon as it blocks the draft.
+- Reject internal JSON wrappers at the RPC boundary, including in tool output and image data that the client skips.
+
 ## [0.4.15] - 2026-12-01
 
 ### Added

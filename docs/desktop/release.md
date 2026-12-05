@@ -26,11 +26,11 @@ The app's version comes from the root `package.json` (`"version": "../../package
 2. **macos_arm64**, **linux_x64** and **windows_x64** check out that same triggering commit, without credentials, confirm it is the authorized one, run `npm ci`, and build with Tauri. macOS also packs the `.app` into the `.app.tar.gz` the updater installs. Each job writes a receipt listing the SHA-256 of its files, and records the receipt's own digest.
 3. **sign_updates** checks the build receipts, then signs the `.app.tar.gz`, the AppImage and the Windows installer with the updater key and writes `latest.json`. It is the only job that sees a secret. It has no checkout and runs no repository code: only the pinned Tauri CLI, installed without install scripts. It fails at once if the key secret is missing. It records a receipt for the files it adds.
 4. **provenance** checks all three receipts against their digests and every file against its receipt, signs the files with `actions/attest`, and writes `SHA256SUMS-desktop`.
-5. **publish** waits up to 30 minutes for `release.yml` to create the draft release, then uploads the ten files into it. It never creates a release and refuses one that is already published.
+5. **publish** waits up to 30 minutes for the CLI draft, or stops sooner if the CLI tag run fails. It then uploads the ten files into the draft. It never creates a release and refuses one that is already published.
 
 Only `publish` can write to the repository, only `provenance` can sign provenance, and only `sign_updates` holds the updater key.
 
-To try the build without releasing, run the workflow by hand on `main` or `dev`. The two files are kept as run artifacts for 5 days and nothing is published. To rebuild a release, re-run the failed jobs of that tag's run; the workflow only ever builds the commit that triggered it.
+To try the build without releasing, run the workflow by hand on `main` or `dev`. Build artifacts are kept for five days. If the Desktop files were already signed and the CLI draft was the only blocker, recover the draft and rerun just the Desktop `publish` job before its artifact expires. See [release recovery](../development/release-workflows.md).
 
 ## Updates
 

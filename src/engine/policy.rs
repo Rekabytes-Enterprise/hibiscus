@@ -35,6 +35,7 @@ pub fn compose(cwd: &Path, surface: Surface, parent: Option<&Path>) -> String {
     prompt.push_str(GITHUB_LOOKUPS);
     prompt.push_str(WEB_RESEARCH);
     if surface == Surface::Chat {
+        prompt.push_str("\nBefore batch edits in an external Git checkout, ask the user to confirm it from Working folder → Choose working repository. Wait for that switch before editing there.\n");
         prompt.push_str("\nWhen you need an answer before proceeding, use ask_user with short suggested answers. The user can choose a suggestion or type their own answer.\n");
     }
     if surface == Surface::Canvas {
