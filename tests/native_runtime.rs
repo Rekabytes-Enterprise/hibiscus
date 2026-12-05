@@ -1271,38 +1271,20 @@ fn web_research_uses_the_existing_shell_and_requires_source_evidence() {
 fn research_returns_evidence_and_an_artifact_for_a_fresh_shell() {
     // Scripted provider calls exercise curl, redirects and filesystem behavior offline.
     let scratch = unique_temp_dir("hibiscus evidence");
-    let path = scratch.join("jobs.html");
     let batch = r#"
         IFS= read -r base < source-url || exit 1
-        fetch() {
-            file="$1"
-            if final=$(curl -q -fsSL --noproxy '*' --max-time 5 -o "$file" -w '%{url_effective}' -- "$base/evidence/$2"); then
-                excerpt=$(sed -n 's|<p>\(.*\)</p>|\1|p' "$file" | grep -F "$3")
-                if [ -n "$excerpt" ]; then
-                    title=$(sed -n 's|<title>\(.*\)</title>|\1|p' "$file")
-                    printf '%s | %s | %s | %s\n' "$final" "$title" "$excerpt" "$file"
-                else
-                    printf 'No supporting passage at %s\n' "$final"
-                    return 1
-                fi
-            else
-                printf 'Fetch failed for %s\n' "$2"
-                return 1
-            fi
-        }
-        export retained='SCRATCH/jobs.html'
-        fetch "$retained" redirect rerun || exit 1
-        fetch 'SCRATCH/downloads.html' downloads 'push access' || fetch 'SCRATCH/drafts.html' drafts 'push access' || exit 1
-    "#.replace("SCRATCH", scratch.to_str().unwrap());
-    let later = format!(
-        "test -z \"${{retained:-}}\" && cd / && grep -F 'Individual jobs' '{}'",
-        path.display()
-    );
+        hibiscus_evidence "$base/evidence/redirect" rerun --keep 'SCRATCH' || exit 1
+        hibiscus_evidence "$base/evidence/missing" unknown
+        test "$?" = 1 || exit 1
+        hibiscus_evidence "$base/evidence/downloads" 'push access'
+        test "$?" = 2 || exit 1
+        hibiscus_evidence "$base/evidence/drafts" 'push access'
+    "#
+    .replace("SCRATCH", scratch.to_str().unwrap());
     let f = Fixture::new(
         "responses",
         vec![
             responses_call("fetch", "bash", &json!({"command":batch}).to_string()),
-            responses_call("reuse", "bash", &json!({"command":later}).to_string()),
             response("Finished the lookup."),
         ],
     );
@@ -1315,21 +1297,40 @@ fn research_returns_evidence_and_an_artifact_for_a_fresh_shell() {
     fs::write(f.root.join("source-url"), format!("{base}\n")).unwrap();
     good(&f.run("", &["Check job reruns and draft visibility."]));
     let requests = f.captured();
-    assert_eq!(requests.len(), 3);
-    let evidence = requests[1]["input"].to_string();
-    for expected in [
-        format!(
-            "{base}/evidence/jobs | Jobs | Individual jobs can be rerun. | {}",
-            path.display()
-        ),
-        format!("No supporting passage at {base}/evidence/downloads"),
-        format!("{base}/evidence/drafts | Drafts | Draft releases require push access."),
-    ] {
-        assert!(evidence.contains(&expected), "{evidence}");
-    }
-    assert!(requests[2]["input"]
-        .to_string()
-        .contains("<p>Individual jobs can be rerun.</p>"));
+    assert_eq!(requests.len(), 2);
+    let input = requests[1]["input"].as_array().unwrap();
+    let output = input
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap()["output"]
+        .as_str()
+        .unwrap();
+    let records: Vec<Value> = output
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert_eq!(records.len(), 4, "{output}");
+    assert_eq!(records[0]["url"], format!("{base}/evidence/jobs"));
+    assert_eq!(records[0]["title"], "Jobs");
+    assert_eq!(records[0]["excerpt"], "Individual jobs can be rerun.");
+    assert_eq!(records[1]["outcome"], "fetch_failed");
+    assert_eq!(records[1]["http"], "404");
+    assert_eq!(records[2]["outcome"], "no_passage");
+    assert_eq!(records[3]["excerpt"], "Draft releases require push access.");
+    let path = std::path::Path::new(records[0]["path"].as_str().unwrap());
+    assert_eq!(path.parent(), Some(scratch.as_path()));
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 1);
+    let later = Command::new("sh")
+        .current_dir("/")
+        .args(["-c", "cat \"$1\"", "sh"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(later.status.success());
+    assert_eq!(
+        String::from_utf8(later.stdout).unwrap().trim(),
+        "Individual jobs can be rerun."
+    );
     let routes: Vec<_> = f
         .headers
         .lock()
@@ -1344,7 +1345,10 @@ fn research_returns_evidence_and_an_artifact_for_a_fresh_shell() {
                 .map(str::to_owned)
         })
         .collect();
-    assert_eq!(routes, ["redirect", "jobs", "downloads", "drafts"]);
+    assert_eq!(
+        routes,
+        ["redirect", "jobs", "missing", "downloads", "drafts"]
+    );
     fs::remove_dir_all(scratch).unwrap();
 }
 
