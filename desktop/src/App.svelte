@@ -15,6 +15,8 @@
   import Composer from "./lib/Composer.svelte";
   import Icon from "./lib/Icon.svelte";
   import Menu from "./lib/Menu.svelte";
+  import MobileShare from "./lib/MobileShare.svelte";
+  import RooxcodeUsageNotice from "./lib/RooxcodeUsageNotice.svelte";
   import { added, moved, opened, removed } from "./lib/folders";
   import { name, wslDistro } from "./lib/paths";
   import Models from "./lib/Models.svelte";
@@ -1099,6 +1101,11 @@
       {#if page === "chat" && folder}
         <button class="iconbtn" class:on={showBrowser} onclick={() => (browserOpen ? closeBrowser() : (browserOpen = true))} title={showBrowser ? "Hide browser" : "Show browser"} aria-label="Browser" aria-pressed={showBrowser}><Icon name="globe" /></button>
       {/if}
+      {#if sessionFile && folder && !fromCanvas}
+        {#key sessionFile}
+          <MobileShare workspace={name(folder)} {title} {chat} {model} {changes} disabled={opening} />
+        {/key}
+      {/if}
       {#if active}
         <button class="iconbtn" class:on={panelOpen} onclick={() => (panelOpen = !panelOpen)} title={panelOpen ? "Hide session details" : "Show session details"} aria-label="Session details" aria-pressed={panelOpen}><Icon name="panel" /></button>
       {/if}
@@ -1130,6 +1137,14 @@
     {/if}
     {#if folder}
       <div class="dock">
+        {#if chat.rooxcodeAccountLimit && model?.provider === "rooxcode"}
+          {#key chat.rooxcodeAccountLimit}
+            <RooxcodeUsageNotice
+              retryAfter={chat.rooxcodeAccountLimit.retryAfter}
+              ondismiss={() => (chat = { ...chat, rooxcodeAccountLimit: null })}
+            />
+          {/key}
+        {/if}
         <Composer bind:this={composer} running={chat.running} disabled={opening} {chat} onsend={send} onabort={() => post({ type: "abort" }).catch(() => {})} />
         <div class="status">
           <Menu

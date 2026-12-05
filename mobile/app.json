@@ -1,0 +1,23 @@
+{
+  "expo": {
+    "name": "Hibiscus",
+    "slug": "hibiscus-mobile",
+    "version": "0.1.0",
+    "scheme": "hibiscus-mobile",
+    "platforms": [
+      "android"
+    ],
+    "orientation": "portrait",
+    "icon": "./assets/hibiscus.png",
+    "userInterfaceStyle": "dark",
+    "android": {
+      "package": "my.rekabytes.hibiscus.mobile",
+      "softwareKeyboardLayoutMode": "resize"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      "./plugins/with-loopback-android"
+    ]
+  }
+}
