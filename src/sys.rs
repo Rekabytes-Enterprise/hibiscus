@@ -111,27 +111,47 @@ pub(crate) fn verification_shell(script: &str) -> crate::Result<std::process::Co
     let mut command = std::process::Command::new(
         git_bash().ok_or("Grouped checks require Git Bash or WSL on Windows.")?,
     );
-    command.args(["-c", script]);
+    command.args(["-c", evidence_script(script, false).as_ref()]);
     crate::video_engine::prepare(&mut command);
     Ok(command)
+}
+
+/// Install the curl helper in the shell that will run the command (including WSL).
+/// Ordinary commands keep their original command line and startup cost.
+pub(crate) fn evidence_script(script: &str, powershell: bool) -> std::borrow::Cow<'_, str> {
+    if !script.contains("hibiscus_evidence") {
+        return script.into();
+    }
+    let helper = include_str!("engine/curl_evidence.py");
+    if powershell {
+        format!("function hibiscus_evidence {{\n@'\n{helper}\n'@ | python -I - @args\n}}\n{script}")
+            .into()
+    } else {
+        format!("hibiscus_evidence() {{ python3 -I - \"$@\" <<'HIBISCUS_EVIDENCE_PY'\n{helper}HIBISCUS_EVIDENCE_PY\n}}\n{script}").into()
+    }
 }
 
 fn base_shell(script: &str) -> std::process::Command {
     #[cfg(unix)]
     {
         let mut command = std::process::Command::new("/bin/sh");
-        command.args(["-c", script]);
+        command.args(["-c", evidence_script(script, false).as_ref()]);
         command
     }
     #[cfg(windows)]
     {
         if let Some(bash) = git_bash() {
             let mut command = std::process::Command::new(bash);
-            command.args(["-c", script]);
+            command.args(["-c", evidence_script(script, false).as_ref()]);
             command
         } else {
             let mut command = std::process::Command::new("powershell.exe");
-            command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                evidence_script(script, true).as_ref(),
+            ]);
             command
         }
     }

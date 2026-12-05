@@ -4,6 +4,12 @@ All notable changes to Hibiscus are documented here.
 
 ## [Unreleased]
 
+## [0.4.19] - 2026-12-05
+
+### Added
+
+- Bash research can use `hibiscus_evidence URL PHRASE` to get a source link and matching passage in one curl call. Add `--keep-dir` with a scratch directory to save the readable page for later excerpts.
+
 ## [0.4.18] - 2026-12-05
 
 ### Changed
