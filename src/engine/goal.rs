@@ -30,7 +30,7 @@ struct Evidence {
 pub(super) fn definition(verification_pending: bool) -> Value {
     let mut definition = json!({
         "name":"goal",
-        "description":"Track an explicit checklist. Set scope for phased implementation. Complete steps by one-based id.",
+        "description":"Track an explicit checklist. Complete steps by one-based id. Omit scope for checklists that include research, inventory or reporting. Setting scope requires fresh unit, entry-point and failure-path checks for every step. Reserve it for a sequence of independently testable implementation phases.",
         "parameters":{"type":"object","properties":{
             "action":{"type":"string","enum":["set","complete","clear"]},
             "steps":{"type":"array","items":{"type":"string"}},
