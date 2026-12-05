@@ -119,16 +119,31 @@ pub(crate) fn verification_shell(script: &str) -> crate::Result<std::process::Co
 /// Install the curl helper in the shell that will run the command (including WSL).
 /// Ordinary commands keep their original command line and startup cost.
 pub(crate) fn evidence_script(script: &str, powershell: bool) -> std::borrow::Cow<'_, str> {
-    if !script.contains("hibiscus_evidence") {
+    let mut prelude = String::new();
+    for (name, helper) in [
+        ("hibiscus_evidence", include_str!("engine/curl_evidence.py")),
+        (
+            "hibiscus_issues",
+            include_str!("engine/github_inventory.py"),
+        ),
+    ] {
+        if script.contains(name) {
+            if powershell {
+                prelude.push_str(&format!(
+                    "function {name} {{\n@'\n{helper}\n'@ | python -I - @args\n}}\n"
+                ));
+            } else {
+                prelude.push_str(&format!(
+                    "{name}() {{ python3 -I - \"$@\" <<'HIBISCUS_PY'\n{helper}HIBISCUS_PY\n}}\n"
+                ));
+            }
+        }
+    }
+    if prelude.is_empty() {
         return script.into();
     }
-    let helper = include_str!("engine/curl_evidence.py");
-    if powershell {
-        format!("function hibiscus_evidence {{\n@'\n{helper}\n'@ | python -I - @args\n}}\n{script}")
-            .into()
-    } else {
-        format!("hibiscus_evidence() {{ python3 -I - \"$@\" <<'HIBISCUS_EVIDENCE_PY'\n{helper}HIBISCUS_EVIDENCE_PY\n}}\n{script}").into()
-    }
+    prelude.push_str(script);
+    prelude.into()
 }
 
 fn base_shell(script: &str) -> std::process::Command {

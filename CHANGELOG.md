@@ -4,6 +4,13 @@ All notable changes to Hibiscus are documented here.
 
 ## [Unreleased]
 
+## [0.4.20] - 2026-12-06
+
+### Changed
+
+- For multi-step reports, Bash can fetch open issues and save compact rows inside the task directory in one call. Successful source lookups now carry citation guidance into the next step.
+- Documentation lookups can reuse a passage across shells and cap a claim at one alternative by passing `--claim DIR LABEL`. The lookup records live inside the task directory.
+
 ## [0.4.19] - 2026-12-05
 
 ### Added
