@@ -14,6 +14,7 @@ use tokio::{process::Command, sync::watch};
 fn bash(shell: String) -> Value {
     let mut properties = json!({"command":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":600},"description":{"type":"string","maxLength":200,"description":"A few words on what the command does, shown to the user, such as \"Run the tests\"."}});
     let mut description = shell;
+    description.push_str(" Each call starts a fresh shell. Pass paths explicitly across calls. Shell variables, exports and directory changes do not carry over.");
     if jobs() {
         properties["background"] = json!({"type":"boolean","description":"Start it as a background job and return at once. Use it for long commands such as a render, a test suite or a watcher, then check on it with the job tool."});
         description.push_str("\nSet background for commands that run long; they keep running between tool calls and show in the app's Background tasks pane.");
