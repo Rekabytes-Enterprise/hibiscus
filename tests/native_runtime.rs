@@ -1315,7 +1315,8 @@ fn research_returns_evidence_and_an_artifact_for_a_fresh_shell() {
     assert_eq!(records[0]["excerpt"], "Individual jobs can be rerun.");
     assert_eq!(records[1]["outcome"], "fetch_failed");
     assert_eq!(records[1]["http"], "404");
-    assert_eq!(records[2]["outcome"], "no_passage");
+    assert_eq!(records[2]["outcome"], "no_phrase_match");
+    assert_eq!(records[2]["preview"], "Asset sizes");
     assert_eq!(records[3]["excerpt"], "Draft releases require push access.");
     let path = std::path::Path::new(records[0]["path"].as_str().unwrap());
     assert_eq!(path.parent(), Some(scratch.as_path()));

@@ -103,7 +103,7 @@ def lookup(args):
     passage = " ".join(text.split())
     match = re.search(re.escape(" ".join(args.phrase.split())), passage, re.I)
     if not match:
-        return dict(evidence, outcome="no_passage"), 2
+        return dict(evidence, outcome="no_phrase_match", preview=passage[:600]), 2
     start = max(0, match.start() - 180)
     return dict(evidence, outcome="passage", excerpt=passage[start:start + 600]), 0
 
