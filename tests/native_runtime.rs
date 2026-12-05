@@ -89,6 +89,20 @@ impl Fixture {
                             .lock()
                             .unwrap()
                             .push(json!({"route":route,"headers":fields}));
+                        if let Some(path) = route
+                            .strip_prefix("GET /evidence/")
+                            .and_then(|r| r.split_whitespace().next())
+                        {
+                            let (status, extra, page) = match path {
+                                "redirect" => (302, "Location: /evidence/jobs\r\n", ""),
+                                "jobs" => (200, "", "<title>Jobs</title>\n<p>Individual jobs can be rerun.</p>"),
+                                "downloads" => (200, "", "<title>Downloads</title>\n<p>Asset sizes</p>"),
+                                "drafts" => (200, "", "<title>Drafts</title>\n<p>Draft releases require push access.</p>"),
+                                _ => (404, "", ""),
+                            };
+                            write!(socket, "HTTP/1.1 {status} Fixture\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()).unwrap();
+                            continue;
+                        }
                         if route.starts_with("GET /v1/models ") {
                             let fixture: Value =
                                 fs::read(server_root.join("rooxcode-catalog.json"))
@@ -1137,6 +1151,10 @@ fn github_issue_inventory_has_a_direct_lookup_and_completion_rule() {
     for guidance in [
         "start with `gh issue list` through bash",
         "account for the list limit",
+        "reuse that inventory for counts and the final answer",
+        "successful empty list means zero matches",
+        "fetch only the missing data",
+        "only for a requested refresh",
         "return the list and links and end the turn",
         "Fetch issue bodies only when needed to answer, batching independent detail reads",
         "Skip auth, CLI version, remote, branch, closed-issue and source checks",
@@ -1192,6 +1210,10 @@ fn web_research_uses_the_existing_shell_and_requires_source_evidence() {
         "--connect-timeout 5 --max-time 15 --max-redirs 3",
         "use no credentials or cookies",
         "Batch independent fetches in one shell call",
+        "%{url_effective}",
+        "without a supporting passage is an evidence gap",
+        "task’s authorized scratch directory",
+        "Pass that exact path to a later shell",
         "try one relevant alternative for a routine lookup",
         "Distinguish zero matches from a failed search",
         "supported by original sources or matching public copies",
@@ -1209,6 +1231,87 @@ fn web_research_uses_the_existing_shell_and_requires_source_evidence() {
     assert!(!tools
         .iter()
         .any(|tool| matches!(tool["name"].as_str(), Some("web_search" | "web_fetch"))));
+}
+
+#[test]
+fn research_returns_evidence_and_an_artifact_for_a_fresh_shell() {
+    // Scripted provider calls exercise curl, redirects and filesystem behavior offline.
+    let scratch = unique_temp_dir("hibiscus evidence");
+    let path = scratch.join("jobs.html");
+    let batch = r#"
+        IFS= read -r base < source-url || exit 1
+        fetch() {
+            file="$1"
+            if final=$(curl -q -fsSL --noproxy '*' --max-time 5 -o "$file" -w '%{url_effective}' -- "$base/evidence/$2"); then
+                excerpt=$(sed -n 's|<p>\(.*\)</p>|\1|p' "$file" | grep -F "$3")
+                if [ -n "$excerpt" ]; then
+                    title=$(sed -n 's|<title>\(.*\)</title>|\1|p' "$file")
+                    printf '%s | %s | %s | %s\n' "$final" "$title" "$excerpt" "$file"
+                else
+                    printf 'No supporting passage at %s\n' "$final"
+                    return 1
+                fi
+            else
+                printf 'Fetch failed for %s\n' "$2"
+                return 1
+            fi
+        }
+        export retained='SCRATCH/jobs.html'
+        fetch "$retained" redirect rerun || exit 1
+        fetch 'SCRATCH/downloads.html' downloads 'push access' || fetch 'SCRATCH/drafts.html' drafts 'push access' || exit 1
+    "#.replace("SCRATCH", scratch.to_str().unwrap());
+    let later = format!(
+        "test -z \"${{retained:-}}\" && cd / && grep -F 'Individual jobs' '{}'",
+        path.display()
+    );
+    let f = Fixture::new(
+        "responses",
+        vec![
+            responses_call("fetch", "bash", &json!({"command":batch}).to_string()),
+            responses_call("reuse", "bash", &json!({"command":later}).to_string()),
+            response("Finished the lookup."),
+        ],
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(f.root.join("app/config.json")).unwrap()).unwrap();
+    let base = config["providers"][0]["baseUrl"]
+        .as_str()
+        .unwrap()
+        .trim_end_matches("/v1");
+    fs::write(f.root.join("source-url"), format!("{base}\n")).unwrap();
+    good(&f.run("", &["Check job reruns and draft visibility."]));
+    let requests = f.captured();
+    assert_eq!(requests.len(), 3);
+    let evidence = requests[1]["input"].to_string();
+    for expected in [
+        format!(
+            "{base}/evidence/jobs | Jobs | Individual jobs can be rerun. | {}",
+            path.display()
+        ),
+        format!("No supporting passage at {base}/evidence/downloads"),
+        format!("{base}/evidence/drafts | Drafts | Draft releases require push access."),
+    ] {
+        assert!(evidence.contains(&expected), "{evidence}");
+    }
+    assert!(requests[2]["input"]
+        .to_string()
+        .contains("<p>Individual jobs can be rerun.</p>"));
+    let routes: Vec<_> = f
+        .headers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| {
+            entry["route"]
+                .as_str()?
+                .strip_prefix("GET /evidence/")?
+                .split_whitespace()
+                .next()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(routes, ["redirect", "jobs", "downloads", "drafts"]);
+    fs::remove_dir_all(scratch).unwrap();
 }
 
 #[test]
