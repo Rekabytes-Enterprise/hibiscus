@@ -1151,6 +1151,7 @@ fn github_issue_inventory_has_a_direct_lookup_and_completion_rule() {
     for guidance in [
         "start with `gh issue list` through bash",
         "account for the list limit",
+        "A capped list satisfies the request without a separate total-count query",
         "reuse that inventory for counts and the final answer",
         "successful empty list means zero matches",
         "fetch only the missing data",
@@ -1164,6 +1165,14 @@ fn github_issue_inventory_has_a_direct_lookup_and_completion_rule() {
     ] {
         assert!(system.contains(guidance), "{guidance}");
     }
+    let tools = requests[0]["tools"].as_array().unwrap();
+    let description = |name| {
+        tools.iter().find(|t| t["name"] == name).unwrap()["description"]
+            .as_str()
+            .unwrap()
+    };
+    assert!(description("goal").contains("Omit scope for checklists that include research"));
+    assert!(description("bash").contains("Each call starts a fresh shell"));
     let result = requests[1]["input"].to_string();
     let reply = String::from_utf8_lossy(&output.stdout);
     for link in answer.lines() {
