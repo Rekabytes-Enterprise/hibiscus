@@ -50,7 +50,7 @@ def lookup(args):
     if not args.phrase.strip():
         raise ValueError("Supply a phrase to look for")
     if args.keep and not (args.keep.is_absolute() and args.keep.is_dir()):
-        raise ValueError("--keep needs the absolute path to an existing task scratch directory")
+        raise ValueError("--keep-dir takes an existing absolute directory; omit the filename. Omit the option entirely for evidence only.")
     cmd = [
         "curl", "-q", "-fsSL", "--globoff", "--disallow-username-in-url",
         "--connect-timeout", "5", "--max-time", "15", "--max-redirs", "3",
@@ -105,14 +105,14 @@ def lookup(args):
     if not match:
         return dict(evidence, outcome="no_phrase_match", preview=passage[:600]), 2
     start = max(0, match.start() - 180)
-    return dict(evidence, outcome="passage", excerpt=passage[start:start + 600]), 0
+    return dict(evidence, outcome="passage", passage=passage[start:start + 600]), 0
 
 
 def main():
     parser = argparse.ArgumentParser(prog="hibiscus_evidence")
     parser.add_argument("url")
     parser.add_argument("phrase")
-    parser.add_argument("--keep", type=Path, metavar="ABSOLUTE_SCRATCH_DIR")
+    parser.add_argument("--keep-dir", "--keep", dest="keep", type=Path, metavar="ABSOLUTE_SCRATCH_DIR")
     try:
         evidence, status = lookup(parser.parse_args())
     except (OSError, ValueError) as error:

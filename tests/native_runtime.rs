@@ -1273,7 +1273,9 @@ fn research_returns_evidence_and_an_artifact_for_a_fresh_shell() {
     let scratch = unique_temp_dir("hibiscus evidence");
     let batch = r#"
         IFS= read -r base < source-url || exit 1
-        hibiscus_evidence "$base/evidence/redirect" rerun --keep 'SCRATCH' || exit 1
+        hibiscus_evidence "$base/evidence/redirect" rerun --keep-dir 'SCRATCH/jobs.txt'
+        test "$?" = 1 || exit 1
+        hibiscus_evidence "$base/evidence/redirect" rerun --keep-dir 'SCRATCH' || exit 1
         hibiscus_evidence "$base/evidence/missing" unknown
         test "$?" = 1 || exit 1
         hibiscus_evidence "$base/evidence/downloads" 'push access'
@@ -1309,15 +1311,21 @@ fn research_returns_evidence_and_an_artifact_for_a_fresh_shell() {
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
-    assert_eq!(records.len(), 4, "{output}");
+    assert_eq!(records.len(), 5, "{output}");
+    assert_eq!(records[0]["outcome"], "failed");
+    assert!(records[0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("omit the filename"));
+    let records = &records[1..];
     assert_eq!(records[0]["url"], format!("{base}/evidence/jobs"));
     assert_eq!(records[0]["title"], "Jobs");
-    assert_eq!(records[0]["excerpt"], "Individual jobs can be rerun.");
+    assert_eq!(records[0]["passage"], "Individual jobs can be rerun.");
     assert_eq!(records[1]["outcome"], "fetch_failed");
     assert_eq!(records[1]["http"], "404");
     assert_eq!(records[2]["outcome"], "no_phrase_match");
     assert_eq!(records[2]["preview"], "Asset sizes");
-    assert_eq!(records[3]["excerpt"], "Draft releases require push access.");
+    assert_eq!(records[3]["passage"], "Draft releases require push access.");
     let path = std::path::Path::new(records[0]["path"].as_str().unwrap());
     assert_eq!(path.parent(), Some(scratch.as_path()));
     assert_eq!(fs::read_dir(&scratch).unwrap().count(), 1);
