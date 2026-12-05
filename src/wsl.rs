@@ -255,7 +255,15 @@ impl Run {
         command.args(["-d", &self.distro, "--cd", &linux, "--exec", "bash", "-c"]).arg(
             r#"setsid bash -lc "$1" & p=$!; printf %s "$p" > "/tmp/hibiscus-$2.pid"; wait "$p""#,
         );
-        command.args(["hibiscus", &format!("{}{script}", engine_setup()), &self.id]);
+        command.args([
+            "hibiscus",
+            &format!(
+                "{}{}",
+                engine_setup(),
+                crate::sys::evidence_script(script, false)
+            ),
+            &self.id,
+        ]);
         Ok(command)
     }
 }
