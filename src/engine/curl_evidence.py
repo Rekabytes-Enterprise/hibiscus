@@ -5,6 +5,7 @@ from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,25 @@ class Page(HTMLParser):
     def handle_data(self, data):
         if not self.hidden:
             (self.title if self.in_title else self.parts).append(data)
+
+
+def closest_preview(text, phrase):
+    """Prefer a line containing the query words when exact phrasing differs."""
+    terms = {word.rstrip("s") for word in re.findall(r"[^\W_]+", phrase.casefold())
+             if len(word) > 1}
+    best_score = 0
+    preview = " ".join(text.split())[:600]
+    for line in text.splitlines():
+        # Bound each candidate even when HTML or JSON supplies a very long line.
+        for start in range(0, len(line), 500):
+            window = line[start:start + 600]
+            words = {word.rstrip("s") for word in re.findall(r"[^\W_]+", window.casefold())}
+            score = len(terms & words)
+            if score > best_score:
+                best_score, preview = score, window.strip()
+            if terms and score == len(terms):
+                return preview
+    return preview
 
 
 def lookup(args):
@@ -100,12 +120,64 @@ def lookup(args):
                 Path(saved.name).unlink()
                 raise
             evidence["path"] = saved.name
+    return extract_passage(text, args.phrase, evidence)
+
+
+def extract_passage(text, phrase, evidence):
     passage = " ".join(text.split())
-    match = re.search(re.escape(" ".join(args.phrase.split())), passage, re.I)
+    match = re.search(re.escape(" ".join(phrase.split())), passage, re.I)
     if not match:
-        return dict(evidence, outcome="no_phrase_match", preview=passage[:600]), 2
+        return dict(evidence, outcome="no_phrase_match", preview=closest_preview(text, phrase)), 2
     start = max(0, match.start() - 180)
-    return dict(evidence, outcome="passage", passage=passage[start:start + 600]), 0
+    return dict(evidence, outcome="passage", passage=passage[start:start + 600],
+                next_step="If this answers the claim, use this URL and passage in the report now. Verify the report locally; another source lookup is unnecessary."), 0
+
+
+def claim_lookup(args):
+    """Reserve each transfer before running curl, including across concurrent shells."""
+    from contextlib import closing
+    directory, label = args.claim
+    root = Path(directory)
+    if not root.is_absolute() or not root.is_dir() or not label.strip():
+        raise ValueError("--claim needs an existing absolute task directory and a claim label")
+    if args.keep is None:
+        args.keep = root
+    db = root / ".hibiscus-claims.sqlite3"
+    if db.is_symlink():
+        raise ValueError("Claim storage must be inside the task directory")
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS attempts (claim TEXT, url TEXT, result TEXT, status INTEGER, PRIMARY KEY(claim,url))")
+        conn.execute("BEGIN IMMEDIATE")
+        prior = list(conn.execute("SELECT url,result,status FROM attempts WHERE claim=? ORDER BY rowid DESC", (label,)))
+        for url, result, status in prior:
+            if result is None:
+                return {"outcome": "unsettled", "url": url,
+                        "next_step": "A previous lookup for this claim has no recorded result. No new fetch was started."}, 1
+            record = json.loads(result)
+            if args.url in (url, record.get("url")) and record.get("outcome") == "no_phrase_match" and "path" in record:
+                path = Path(record["path"])
+                if path.is_file() and not path.is_symlink() and path.stat().st_size <= LIMIT * 2:
+                    source = {k: record[k] for k in ("url", "http", "title", "path") if k in record}
+                    record, status = extract_passage(path.read_text(encoding="utf-8"), args.phrase, source)
+                    conn.execute("UPDATE attempts SET result=?,status=? WHERE claim=? AND url=?",
+                                 (json.dumps(record), status, label, url))
+                    conn.commit()
+                    return dict(record, reused=True), status
+            if args.url in (url, record.get("url")) or (status == 0 and not args.alternative):
+                return dict(record, reused=True), status
+        if len(prior) >= 2:
+            return {"outcome": "fallback_exhausted",
+                    "sources": [json.loads(row[1]) for row in prior],
+                    "next_step": "This question has used both sources. Cite the recorded evidence if sufficient, otherwise mark it unverified and continue the task. Keep its original label."}, 2
+        conn.execute("INSERT INTO attempts(claim,url) VALUES(?,?)", (label, args.url))
+        conn.commit()
+        try:
+            record, status = lookup(args)
+        except (OSError, ValueError) as error:
+            record, status = {"outcome": "failed", "error": str(error)}, 1
+        conn.execute("UPDATE attempts SET result=?,status=? WHERE claim=? AND url=?",
+                     (json.dumps(record), status, label, args.url))
+        return record, status
 
 
 def main():
@@ -113,9 +185,15 @@ def main():
     parser.add_argument("url")
     parser.add_argument("phrase")
     parser.add_argument("--keep-dir", "--keep", dest="keep", type=Path, metavar="ABSOLUTE_SCRATCH_DIR")
+    parser.add_argument("--claim", nargs=2, metavar=("TASK_DIR", "LABEL"))
+    parser.add_argument("--alternative", action="store_true",
+                        help="Use the one alternative when a previous passage does not answer the claim")
+    args = parser.parse_args()
+    if args.alternative and not args.claim:
+        parser.error("--alternative requires --claim")
     try:
-        evidence, status = lookup(parser.parse_args())
-    except (OSError, ValueError) as error:
+        evidence, status = claim_lookup(args) if args.claim else lookup(args)
+    except (OSError, ValueError, sqlite3.Error) as error:
         evidence, status = {"outcome": "failed", "error": str(error)}, 1
     print(json.dumps(evidence, ensure_ascii=True))
     return status

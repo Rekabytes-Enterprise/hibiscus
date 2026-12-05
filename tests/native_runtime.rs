@@ -1204,6 +1204,66 @@ fn github_issue_inventory_has_a_direct_lookup_and_completion_rule() {
 }
 
 #[test]
+fn issue_snapshot_survives_clipping_and_distinguishes_empty_from_failed() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new(
+        "responses",
+        vec![
+            calls(vec![(
+                "bash",
+                json!({"command": r#"
+            export PATH="$PWD:$PATH"
+            mkdir scratch
+            hibiscus_issues example/large 150 "$PWD/scratch" || exit 1
+            hibiscus_issues example/large 150 "$PWD/scratch" || exit 1
+            hibiscus_issues example/empty 5 "$PWD/scratch" || exit 1
+            if hibiscus_issues example/failed 5 "$PWD/scratch"; then exit 1; fi
+        "#}),
+            )]),
+            response("Checked issue snapshots."),
+        ],
+    );
+    let gh = fixture.root.join("gh");
+    fs::write(&gh, r#"#!/bin/sh
+echo "$4" >> calls
+case "$4" in
+    example/large) awk 'BEGIN {for (i=1;i<=150;i++) printf "%d\tIssue %d\thttps://example.org/issues/%d\n",i,i,i}' ;;
+    example/empty) exit 0 ;;
+    *) echo partial; exit 1 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(gh, fs::Permissions::from_mode(0o700)).unwrap();
+    good(&fixture.run("", &["Prepare an issue report."]));
+    let requests = fixture.captured();
+    let input = requests[1]["input"].as_array().unwrap();
+    let output = input
+        .iter()
+        .find(|i| i["type"] == "function_call_output")
+        .unwrap()["output"]
+        .as_str()
+        .unwrap();
+    assert!(output.contains("No open issues matched."));
+    assert!(output.contains("Issue lookup failed:"));
+    assert!(!output.contains("https://example.org/issues/150"));
+    let saved: Vec<_> = output
+        .lines()
+        .filter_map(|l| l.strip_prefix("Read the saved rows for the report and verification: "))
+        .collect();
+    assert_eq!(saved.len(), 3);
+    assert_eq!(saved[0], saved[1]);
+    assert_eq!(fs::read_to_string(saved[0]).unwrap().lines().count(), 150);
+    assert_eq!(fs::read_to_string(saved[2]).unwrap(), "");
+    assert_eq!(
+        fs::read_dir(fixture.root.join("scratch")).unwrap().count(),
+        2
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("calls")).unwrap(),
+        "example/large\nexample/empty\nexample/failed\n"
+    );
+}
+
+#[test]
 fn web_research_uses_the_existing_shell_and_requires_source_evidence() {
     const EVIDENCE: &str = "RELEASE_FIXTURE_EVIDENCE";
     const SOURCE: &str = "https://example.org/releases/latest";
@@ -1361,6 +1421,71 @@ fn research_returns_evidence_and_an_artifact_for_a_fresh_shell() {
         routes,
         ["redirect", "jobs", "missing", "downloads", "drafts"]
     );
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn claim_evidence_reuses_redirects_across_shells_and_stops_after_one_alternative() {
+    let scratch = unique_temp_dir("claims with spaces");
+    let commands = [
+        ("redirect", "words absent", "jobs", ""),
+        ("jobs", "Individual jobs", "jobs", ""),
+        ("other", "more detail", "jobs", ""),
+        ("missing", "draft", "visibility", ""),
+        ("downloads", "draft", "visibility", ""),
+        ("drafts", "draft", "visibility", ""),
+        ("drafts", "push access", "jobs", "--alternative"),
+    ];
+    let mut replies: Vec<_> = commands.iter().enumerate().map(|(i,(page, phrase, label, flag))|{
+        let cmd = format!("IFS= read -r base < source-url && hibiscus_evidence \"$base/evidence/{page}\" '{phrase}' --claim '{}' {label} {flag}",scratch.display());
+        responses_call(&format!("lookup-{i}"), "bash", &json!({"command":cmd}).to_string())
+    }).collect();
+    replies.push(response("Finished."));
+    let f = Fixture::new("responses", replies);
+    let config: Value =
+        serde_json::from_slice(&fs::read(f.root.join("app/config.json")).unwrap()).unwrap();
+    let base = config["providers"][0]["baseUrl"]
+        .as_str()
+        .unwrap()
+        .trim_end_matches("/v1");
+    fs::write(f.root.join("source-url"), format!("{base}\n")).unwrap();
+    good(&f.run("", &["Check the two sources."]));
+    let routes: Vec<_> = f
+        .headers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| {
+            entry["route"]
+                .as_str()?
+                .strip_prefix("GET /evidence/")?
+                .split_whitespace()
+                .next()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(
+        routes,
+        ["redirect", "jobs", "missing", "downloads", "drafts"]
+    );
+    let requests = f.captured();
+    let outputs: Vec<_> = requests.last().unwrap()["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["output"].as_str())
+        .collect();
+    assert!(outputs
+        .iter()
+        .any(|s| s.contains("fallback_exhausted") && s.contains("Asset sizes")));
+    assert_eq!(
+        outputs
+            .iter()
+            .filter(|s| s.contains("\"reused\": true"))
+            .count(),
+        2
+    );
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 4);
     fs::remove_dir_all(scratch).unwrap();
 }
 
