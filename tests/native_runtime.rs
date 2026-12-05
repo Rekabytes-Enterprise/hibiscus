@@ -1170,6 +1170,8 @@ fn github_issue_inventory_has_a_direct_lookup_and_completion_rule() {
     for guidance in [
         "start with `gh issue list` through bash",
         "account for the list limit",
+        "[.number,.title,.url] | @tsv",
+        "If output is clipped, read the file in ranges",
         "A capped list satisfies the request without a separate total-count query",
         "reuse that inventory for counts and the final answer",
         "successful empty list means zero matches",
@@ -1192,6 +1194,7 @@ fn github_issue_inventory_has_a_direct_lookup_and_completion_rule() {
     };
     assert!(description("goal").contains("Omit scope for checklists that include research"));
     assert!(description("bash").contains("Each call starts a fresh shell"));
+    assert!(description("bash").contains("hibiscus_evidence 'URL' 'short phrase'"));
     let result = requests[1]["input"].to_string();
     let reply = String::from_utf8_lossy(&output.stdout);
     for link in answer.lines() {
