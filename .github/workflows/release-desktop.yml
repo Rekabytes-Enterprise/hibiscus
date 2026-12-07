@@ -70,7 +70,7 @@ jobs:
         env:
           AUTHORIZED_COMMIT: ${{ needs.verify.outputs.source_commit }}
         run: test "$(git rev-parse HEAD)" = "$AUTHORIZED_COMMIT"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -130,7 +130,7 @@ jobs:
           sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -177,7 +177,7 @@ jobs:
         env:
           AUTHORIZED_COMMIT: ${{ needs.verify.outputs.source_commit }}
         run: test "$(git rev-parse HEAD)" = "$AUTHORIZED_COMMIT"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -246,7 +246,7 @@ jobs:
           printf '%s  %s\n' "$MACOS_ARM64_SHA" dist/receipt-macos "$LINUX_X64_SHA" dist/receipt-linux "$WINDOWS_X64_SHA" dist/receipt-windows | sha256sum -c
           test "$(wc -l < dist/receipt-macos)" -eq 2 && test "$(wc -l < dist/receipt-linux)" -eq 1 && test "$(wc -l < dist/receipt-windows)" -eq 1
           (cd dist && sha256sum -c receipt-macos && sha256sum -c receipt-linux && sha256sum -c receipt-windows)
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Sign the update files
