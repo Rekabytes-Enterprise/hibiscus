@@ -240,6 +240,11 @@ impl Session {
             name: None,
         })
     }
+    /// Reads an owned session without starting an engine or preparing memory.
+    pub(crate) fn read_saved(path: &Path, workspace: &Path) -> Result<Self> {
+        Self::load(owned(&sessions_dir()?, path)?, workspace.canonicalize()?)
+    }
+
     fn load(path: PathBuf, cwd: PathBuf) -> Result<Self> {
         let file = fs::File::open(&path)?;
         if file.metadata()?.len() > 128 * 1024 * 1024 {

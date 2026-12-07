@@ -7,6 +7,65 @@ pub use crate::engine::session::SessionKind;
 pub use crate::engine::RekaSignIn;
 pub use crate::pdf::prepare as prepare_pdf;
 
+/// Saved project folders and the launch folder, unless it was removed.
+pub fn project_folders(launch_folder: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
+    let launch_entry = project_entry(launch_folder)?;
+    let directory = launch_entry.parent().ok_or("Project registry has no parent")?;
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(vec![launch_folder.to_owned()]);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut folders = Vec::new();
+    let mut launch_removed = false;
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|extension| extension == "json") {
+            let folder: Option<std::path::PathBuf> = serde_json::from_slice(&std::fs::read(&path)?)?;
+            match folder {
+                Some(folder) if folder.is_absolute() => folders.push(folder),
+                None if path == launch_entry => launch_removed = true,
+                _ => {}
+            }
+        }
+    }
+    if !launch_removed {
+        folders.push(launch_folder.to_owned());
+    }
+    folders.sort();
+    folders.dedup();
+    Ok(folders)
+}
+
+/// Registers a folder by its canonical path and returns that workspace root.
+pub fn add_project_folder(folder: &std::path::Path) -> Result<std::path::PathBuf> {
+    let folder = folder.canonicalize()?;
+    if !folder.is_dir() {
+        return Err("Select a folder.".into());
+    }
+    crate::engine::config::atomic(&project_entry(&folder)?, &serde_json::to_vec(&folder)?)?;
+    Ok(folder)
+}
+
+/// Removes a project from the list while retaining its folder and sessions.
+pub fn remove_project_folder(folder: &std::path::Path) -> Result<()> {
+    // A removal marker also hides the implicit launch folder across restarts.
+    crate::engine::config::atomic(&project_entry(folder)?, b"null")
+}
+
+fn project_entry(folder: &std::path::Path) -> Result<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    let hash: String = Sha256::digest(folder.as_os_str().as_encoded_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(crate::paths::home()?
+        .join("desktop-projects")
+        .join(format!("{hash}.json")))
+}
+
 /// The agent-browser session the engine's browser tool uses, for the browser pane.
 pub const BROWSER_SESSION: &str = crate::engine::BROWSER_SESSION;
 
@@ -320,6 +379,59 @@ pub fn sessions(workspace: &Path) -> Result<Vec<SavedSession>> {
             })
             .collect(),
     )
+}
+
+/// Recent plain-text messages for a saved chat.
+pub struct ChatPreview {
+    pub messages: Vec<ChatPreviewMessage>,
+    pub has_older_messages: bool,
+    pub model: Option<(String, String)>,
+}
+
+pub struct ChatPreviewMessage {
+    pub from_user: bool,
+    pub text: String,
+}
+
+/// Loads a read-only preview without creating or resuming an engine.
+pub fn chat_preview(workspace: &Path, path: &Path) -> Result<ChatPreview> {
+    use crate::engine::session::{Block, Message, Session};
+    let session = Session::read_saved(path, workspace)?;
+    if session.kind != SessionKind::Chat {
+        return Err("Only saved chats can be opened here".into());
+    }
+
+    const MESSAGE_LIMIT: usize = 40;
+    const TEXT_LIMIT: usize = 8192;
+    let mut messages = session.messages.iter().rev().filter_map(|message| {
+        let (from_user, content) = match message {
+            Message::User { content } => (true, content),
+            Message::Assistant { content, .. } => (false, content),
+            Message::ToolResult { .. } => return None,
+        };
+        let mut chars = content
+            .iter()
+            .filter_map(|block| match block {
+                Block::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+            .flat_map(|text| text.chars().chain(['\n']));
+        let mut text: String = chars.by_ref().take(TEXT_LIMIT).collect();
+        if chars.next().is_some() {
+            text.push('…');
+        } else {
+            text.pop();
+        }
+        (!text.is_empty()).then_some(ChatPreviewMessage { from_user, text })
+    });
+    let mut recent: Vec<_> = messages.by_ref().take(MESSAGE_LIMIT).collect();
+    let has_older_messages = messages.next().is_some();
+    recent.reverse();
+    Ok(ChatPreview {
+        messages: recent,
+        has_older_messages,
+        model: session.model,
+    })
 }
 
 /// Names a saved session that no engine has open; an empty name restores its

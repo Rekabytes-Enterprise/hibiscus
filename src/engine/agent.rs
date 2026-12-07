@@ -58,7 +58,10 @@ enum Command {
     GetToolOutput {
         index: Option<std::num::NonZeroUsize>,
     },
-    GetAvailableModels,
+    GetAvailableModels {
+        #[serde(default)]
+        cached: bool,
+    },
     GetAvailableThinkingLevels,
     GetSessionStats,
     SetModel {
@@ -582,9 +585,9 @@ async fn serve_async(
                     Err(error) => emit(&out, failure(&id, &error.to_string())).await?,
                 }
             }
-            Command::GetAvailableModels => {
+            Command::GetAvailableModels { cached } => {
                 let mut errors = vec![];
-                if !busy {
+                if !busy && !cached {
                     catalog_error =
                         refresh_rooxcode(Arc::make_mut(&mut config), &session, &out).await?;
                     let fresh = super::catalog::refresh(Arc::make_mut(&mut config)).await;
