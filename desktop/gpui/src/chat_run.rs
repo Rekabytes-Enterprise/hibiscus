@@ -1,9 +1,14 @@
 use super::attachments::{self, Attachment};
-use hibiscus::desktop::{self, ChatPreview, Engine, SavedSession, Start};
+use hibiscus::desktop::{
+    self, ChatPreview, ChatPreviewTool, Engine, SavedSession, Start, ToolActivity,
+};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc::Sender;
@@ -14,10 +19,51 @@ pub(super) struct Model {
     pub id: String,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CatalogModel {
+    #[serde(flatten)]
+    pub model: Model,
+    #[serde(default)]
+    pub thinking_levels: Vec<String>,
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default)]
+    pub images: bool,
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ContextUsage {
+    pub tokens: Option<u64>,
+    pub context_window: Option<u64>,
+    pub estimated: bool,
+    #[serde(skip)]
+    pub totals: TokenUsage,
+}
+
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TokenUsage {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cache_read: Option<u64>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+pub(super) struct ExtensionCommand {
+    pub name: String,
+    pub description: String,
+}
+
 pub(super) struct ModelCatalog {
-    pub models: Vec<Model>,
+    pub models: Vec<CatalogModel>,
+    pub thinking: Option<String>,
+    pub context: Option<ContextUsage>,
     pub current: Option<Model>,
     pub notice: Option<String>,
+    pub extensions: Vec<ExtensionCommand>,
 }
 
 pub(super) fn model_catalog(
@@ -30,10 +76,10 @@ pub(super) fn model_catalog(
     let mut engine = Engine::start(start, folder).map_err(|error| error.to_string())?;
     let mut catalog = read_catalog(&mut engine, !refresh)?;
     if new_chat {
-        catalog.current = preferred_model(&catalog);
+        select_preferred(&mut catalog);
         if !refresh && catalog.current.is_none() && desktop::reka_account().is_some() {
             catalog = read_catalog(&mut engine, false)?;
-            catalog.current = preferred_model(&catalog);
+            select_preferred(&mut catalog);
         }
     }
     Ok(catalog)
@@ -49,24 +95,49 @@ fn read_catalog(engine: &mut Engine, cached: bool) -> Result<ModelCatalog, Strin
             Duration::from_secs(45)
         },
     )?;
-    let state = request(engine, json!({"type":"get_state"}), Duration::from_secs(5))?;
-    let mut models: Vec<Model> =
+    let mut state = request(engine, json!({"type":"get_state"}), Duration::from_secs(5))?;
+    let mut models: Vec<CatalogModel> =
         serde_json::from_value(catalog["models"].clone()).map_err(|error| error.to_string())?;
     if desktop::reka_account().is_none() {
-        models.retain(|model| model.provider != "rooxcode");
+        models.retain(|entry| entry.model.provider != "rooxcode");
     }
     Ok(ModelCatalog {
         models,
+        thinking: state["thinkingLevel"].as_str().map(str::to_owned),
+        context: read_context(engine),
         current: serde_json::from_value(state["model"].clone())
             .map_err(|error| error.to_string())?,
         notice: catalog["catalogError"].as_str().map(str::to_owned),
+        extensions: serde_json::from_value(state["extensionCommands"].take()).unwrap_or_default(),
     })
+}
+
+fn read_context(engine: &mut Engine) -> Option<ContextUsage> {
+    let mut data = request(
+        engine,
+        json!({"type":"get_session_stats"}),
+        Duration::from_secs(5),
+    )
+    .ok()?;
+    let mut usage: ContextUsage = serde_json::from_value(data["contextUsage"].take()).ok()?;
+    usage.totals = serde_json::from_value(data["tokens"].take()).unwrap_or_default();
+    Some(usage)
+}
+
+fn select_preferred(catalog: &mut ModelCatalog) {
+    let preferred = preferred_model(catalog);
+    if preferred != catalog.current {
+        catalog.thinking = None;
+        catalog.context = None;
+    }
+    catalog.current = preferred;
 }
 
 fn preferred_model(catalog: &ModelCatalog) -> Option<Model> {
     catalog
         .models
         .iter()
+        .map(|entry| &entry.model)
         .min_by_key(|model| {
             let provider = model.provider.to_ascii_lowercase();
             let priority = match provider.as_str() {
@@ -103,23 +174,72 @@ fn request(engine: &mut Engine, command: Value, timeout: Duration) -> Result<Val
 pub(super) struct Finished {
     pub saved: Option<(PathBuf, ChatPreview)>,
     pub notice: Option<String>,
+    pub context: Option<ContextUsage>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+pub(super) struct QueuedPrompt {
+    pub id: String,
+    pub text: String,
+    pub steer: bool,
+}
+
+pub(super) enum Control {
+    Queue(String),
+    SendNow(String),
 }
 
 pub(super) enum Update {
+    Accepted,
+    QueueReply(Result<(), String>),
+    Queue(Vec<QueuedPrompt>),
+    Notice(String),
+    Rejected(String),
+    AccountLimit(Option<u64>),
     Text(String),
+    User(String),
+    AssistantDone(Option<String>),
+    ToolStarted {
+        name: String,
+        activity: ToolActivity,
+    },
+    ToolDone {
+        id: String,
+        tool: ChatPreviewTool,
+    },
+    Waiting(bool),
+    Compacting(bool),
+    Thinking(String),
     Finished(Result<(Finished, Result<Vec<SavedSession>, String>), String>),
+}
+
+pub(super) struct RunPrompt {
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+    pub model: Option<Model>,
+    pub thinking: Option<String>,
 }
 
 pub(super) fn run(
     folder: &Path,
     selected: Option<PathBuf>,
-    prompt: &str,
-    attachments: &[Attachment],
-    model: Option<&Model>,
+    prompt: RunPrompt,
     cancelled: &AtomicBool,
+    controls: Receiver<Control>,
     updates: &Sender<Update>,
 ) -> Result<Finished, String> {
-    let command = attachments::prepare(prompt, attachments, cancelled)?;
+    let compact =
+        prompt.attachments.is_empty() && prompt.text.split_whitespace().next() == Some("/compact");
+    let command = if compact {
+        if selected.is_none() {
+            return Err("Open a saved chat before compacting.".into());
+        }
+        let instructions = prompt.text.trim_start()["/compact".len()..].trim();
+        json!({"type":"compact","customInstructions":(!instructions.is_empty()).then_some(instructions)})
+    } else {
+        attachments::prepare(&prompt.text, &prompt.attachments, cancelled)?
+    };
+    let model = prompt.model.as_ref();
     if cancelled.load(Ordering::Relaxed) || updates.is_closed() {
         return Err("Stopped.".into());
     }
@@ -163,6 +283,13 @@ pub(super) fn run(
             )?;
         }
     }
+    if let Some(level) = prompt.thinking {
+        request(
+            &mut engine,
+            json!({"type":"set_thinking_level","level":level}),
+            Duration::from_secs(5),
+        )?;
+    }
     if cancelled.load(Ordering::Relaxed) {
         return Err("Stopped.".into());
     }
@@ -171,6 +298,9 @@ pub(super) fn run(
     let mut aborted = false;
     let mut notice = None;
     let mut pending = String::new();
+    let mut queue_request = None;
+    let mut steer_requests = std::collections::HashSet::new();
+    let mut saw_initial_user = false;
     let mut last_paint = Instant::now();
     loop {
         if updates.is_closed() {
@@ -182,13 +312,76 @@ pub(super) fn run(
                 .map_err(|error| error.to_string())?;
             aborted = true;
         }
+        if !aborted {
+            if let Ok(control) = controls.try_recv() {
+                match control {
+                    Control::Queue(text) => {
+                        queue_request = Some(
+                            engine
+                                .send(json!({
+                                    "type":"prompt",
+                                    "message":text,
+                                    "streamingBehavior":"followUp",
+                                    "queueOnly":true
+                                }))
+                                .map_err(|error| error.to_string())?,
+                        );
+                    }
+                    Control::SendNow(id) => {
+                        let request = engine
+                            .send(json!({
+                                "type":"steer_queued_prompt",
+                                "queueId":id
+                            }))
+                            .map_err(|error| error.to_string())?;
+                        steer_requests.insert(request);
+                    }
+                }
+            }
+        }
         let event = engine
             .next_event(Duration::from_millis(35))
             .map_err(|error| error.to_string())?;
         if let Some(event) = event {
             match event["type"].as_str() {
-                Some("response") if event["id"] == prompt_id && event["success"] == false => {
-                    return Err(response_error(&event));
+                Some("response") => {
+                    let id = event["id"].as_str().unwrap_or_default();
+                    let success = event["success"] == true;
+                    if id == prompt_id {
+                        if !success {
+                            return Err(response_error(&event));
+                        }
+                        send_update(updates, Update::Accepted)?;
+                        if compact {
+                            notice = Some("Conversation compacted.".into());
+                            break;
+                        }
+                    } else if queue_request.as_deref() == Some(id) {
+                        queue_request = None;
+                        send_update(
+                            updates,
+                            Update::QueueReply(if success {
+                                Ok(())
+                            } else {
+                                Err(response_error(&event))
+                            }),
+                        )?;
+                    } else if steer_requests.remove(id) && !success {
+                        send_update(updates, Update::Notice(response_error(&event)))?;
+                    }
+                }
+                Some("queue_update") => {
+                    if let Ok(prompts) = serde_json::from_value(event["prompts"].clone()) {
+                        send_update(updates, Update::Queue(prompts))?;
+                    }
+                }
+                Some("queue_rejected") => {
+                    if let Some(text) = event["message"].as_str() {
+                        send_update(updates, Update::Rejected(text.into()))?;
+                    }
+                    if let Some(error) = event["error"].as_str() {
+                        send_update(updates, Update::Notice(error.into()))?;
+                    }
                 }
                 Some("message_update")
                     if event["assistantMessageEvent"]["type"] == "text_delta" =>
@@ -197,13 +390,90 @@ pub(super) fn run(
                         pending.push_str(delta);
                     }
                 }
-                Some("message_end") if event["message"]["stopReason"] == "error" => {
-                    notice = Some(
-                        event["message"]["errorMessage"]
-                            .as_str()
-                            .unwrap_or("The response ended with an error.")
-                            .to_owned(),
-                    );
+                Some("message_start") if event["message"]["role"] == "user" => {
+                    if saw_initial_user {
+                        send_update(updates, Update::User(message_text(&event["message"])))?;
+                    }
+                    saw_initial_user = true;
+                }
+                Some("message_end") if event["message"]["role"] == "assistant" => {
+                    publish(updates, &mut pending)?;
+                    let message = &event["message"];
+                    let final_text = if message["stopReason"] == "error" {
+                        if let Some(limit) = message["rooxcodeAccountLimit"].as_object() {
+                            let retry = limit
+                                .get("retryAfter")
+                                .and_then(Value::as_u64)
+                                .filter(|seconds| *seconds <= 604_800);
+                            send_update(updates, Update::AccountLimit(retry))?;
+                        }
+                        notice = Some(
+                            message["errorMessage"]
+                                .as_str()
+                                .unwrap_or("The response ended with an error.")
+                                .to_owned(),
+                        );
+                        None
+                    } else {
+                        Some(message_text(message))
+                    };
+                    send_update(updates, Update::AssistantDone(final_text))?;
+                }
+                Some("tool_execution_start") => {
+                    publish(updates, &mut pending)?;
+                    if let (Some(id), Some(name)) =
+                        (event["toolCallId"].as_str(), event["toolName"].as_str())
+                    {
+                        send_update(
+                            updates,
+                            Update::ToolStarted {
+                                name: name.into(),
+                                activity: ToolActivity::new(name, id, &event["args"], "", None),
+                            },
+                        )?;
+                    }
+                }
+                Some("tool_execution_end") => {
+                    if let (Some(id), Some(name)) =
+                        (event["toolCallId"].as_str(), event["toolName"].as_str())
+                    {
+                        let mut tool = ChatPreviewTool::from_result(
+                            name,
+                            event["isError"] == true,
+                            &event["result"]["details"],
+                        );
+                        tool.activity = Some(ToolActivity::new(
+                            name,
+                            id,
+                            &Value::Null,
+                            event["result"]["content"][0]["text"]
+                                .as_str()
+                                .unwrap_or_default(),
+                            event["durationMs"].as_u64(),
+                        ));
+                        send_update(
+                            updates,
+                            Update::ToolDone {
+                                id: id.into(),
+                                tool,
+                            },
+                        )?;
+                    }
+                }
+                Some("thinking_update") => {
+                    send_update(
+                        updates,
+                        Update::Thinking(event["delta"].as_str().unwrap_or_default().to_owned()),
+                    )?;
+                }
+                Some("compaction_start") => {
+                    send_update(updates, Update::Compacting(true))?;
+                }
+                Some("compaction_end") => {
+                    send_update(updates, Update::Compacting(false))?;
+                }
+                Some("provider_status") => {
+                    send_update(updates, Update::Waiting(event["waiting"] == true))?;
                 }
                 Some("agent_settled") => break,
                 _ => {}
@@ -243,14 +513,37 @@ pub(super) fn run(
     if aborted && notice.is_none() {
         notice = Some("Stopped.".into());
     }
-    Ok(Finished { saved, notice })
+    let context = read_context(&mut engine);
+    Ok(Finished {
+        saved,
+        notice,
+        context,
+    })
+}
+
+fn message_text(message: &Value) -> String {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        // Only reply text. Thinking blocks also carry a `text` field, and
+        // including them here would paste the reasoning into the chat as
+        // ordinary reply text when the finished message replaces the stream.
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn send_update(updates: &Sender<Update>, event: Update) -> Result<(), String> {
+    updates
+        .blocking_send(event)
+        .map_err(|_| "Chat window closed.".into())
 }
 
 fn publish(updates: &Sender<Update>, pending: &mut String) -> Result<(), String> {
     if !pending.is_empty() {
-        updates
-            .blocking_send(Update::Text(std::mem::take(pending)))
-            .map_err(|_| "Chat window closed.".to_string())?;
+        send_update(updates, Update::Text(std::mem::take(pending)))?;
     }
     Ok(())
 }
@@ -265,6 +558,16 @@ fn response_error(event: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finished_message_text_never_carries_reasoning_into_the_reply() {
+        let message = serde_json::json!({"content":[
+            {"type":"thinking","text":"private deliberation"},
+            {"type":"text","text":"the reply"},
+            {"type":"toolCall","id":"t","name":"bash","arguments":{}},
+        ]});
+        assert_eq!(message_text(&message), "the reply");
+    }
 
     fn model(provider: &str, id: &str) -> Model {
         Model {
@@ -281,15 +584,27 @@ mod tests {
         let qwen = model("Qwen Cloud", "qwen-flash");
         let other = model("openrouter", "other");
         let mut catalog = ModelCatalog {
-            models: vec![
+            models: [
                 other.clone(),
                 qwen.clone(),
                 codex.clone(),
                 claude.clone(),
                 claude_configured.clone(),
-            ],
+            ]
+            .into_iter()
+            .map(|model| CatalogModel {
+                model,
+                thinking_levels: Vec::new(),
+                context_window: None,
+                reasoning: false,
+                images: false,
+            })
+            .collect(),
+            thinking: None,
+            context: None,
             current: Some(other.clone()),
             notice: None,
+            extensions: Vec::new(),
         };
         assert_eq!(preferred_model(&catalog), Some(claude));
         catalog.current = Some(claude_configured.clone());

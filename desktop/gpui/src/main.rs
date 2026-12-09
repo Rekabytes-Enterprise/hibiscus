@@ -1,12 +1,14 @@
 mod attachments;
+mod avatar;
 mod chat_run;
 mod composer;
 mod providers;
+mod search;
 mod workspace;
 
 use gpui::{
-    div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, App, Application, Bounds,
-    Context, IntoElement, SharedString, Window, WindowBounds, WindowOptions,
+    div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, App, Bounds, Context,
+    IntoElement, SharedString, Window, WindowBounds, WindowOptions,
 };
 use hibiscus::desktop::{self, RekaSignIn};
 use std::{borrow::Cow, path::PathBuf};
@@ -23,32 +25,61 @@ impl gpui::AssetSource for BrandAssets {
             "sidebar/plus.svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>"#,
             "sidebar/search.svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>"#,
             "sidebar/chat.svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.8" stroke-linejoin="round"><path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-6 4V6a2 2 0 0 1 2-2z"/></svg>"#,
+            "icons/details.svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.7" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5v14"/></svg>"#,
+            "icons/monitor.svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.7" stroke-linecap="round"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>"#,
             "icons/close.svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg>"#,
             "sidebar/folder.svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>"#,
-            _ => return Ok(None),
+            "icons/bolt.svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>"#,
+            "icons/reset.svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>"#,
+            _ => return gpui_kit::assets::Assets.load(path),
         };
         Ok(Some(Cow::Borrowed(data)))
     }
 
-    fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
-        Ok([
-            "hibi.png",
-            "sidebar/plus.svg",
-            "sidebar/search.svg",
-            "sidebar/chat.svg",
-            "icons/close.svg",
-            "sidebar/folder.svg",
-        ]
-        .into_iter()
-        .map(Into::into)
-        .collect())
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        let mut assets = gpui_kit::assets::Assets.list(path)?;
+        assets.extend(
+            [
+                "hibi.png",
+                "sidebar/plus.svg",
+                "sidebar/search.svg",
+                "sidebar/chat.svg",
+                "icons/close.svg",
+                "icons/details.svg",
+                "icons/monitor.svg",
+                "sidebar/folder.svg",
+            ]
+            .into_iter()
+            .map(SharedString::from),
+        );
+        Ok(assets)
     }
 }
 
 enum Account {
     Loading,
     SignedOut,
-    SignedIn(String),
+    SignedIn(Profile),
+}
+
+struct Profile {
+    name: String,
+    email: Option<String>,
+    avatar: Option<String>,
+}
+
+impl From<&desktop::RekaAccount> for Profile {
+    fn from(account: &desktop::RekaAccount) -> Self {
+        Self {
+            name: account
+                .name
+                .clone()
+                .or_else(|| account.email.clone())
+                .unwrap_or_else(|| "Reka Bytes".into()),
+            email: account.email.clone(),
+            avatar: account.avatar.clone(),
+        }
+    }
 }
 
 struct SignInAttempt {
@@ -385,29 +416,15 @@ impl Render for HibiWindow {
                 Account::SignedIn(_) => {}
             }
         }
-        self.workspace.render(&self.account, cx).into_any_element()
-    }
-}
-
-struct HibiFrame(gpui::Entity<HibiWindow>);
-
-impl Render for HibiFrame {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .child(self.0.clone())
-            .children(gpui_component::Root::render_dialog_layer(window, cx))
+        self.workspace
+            .render(&self.account, window, cx)
+            .into_any_element()
     }
 }
 
 fn account() -> Account {
     match desktop::reka_account() {
-        Some(account) => Account::SignedIn(
-            account
-                .name
-                .or(account.email)
-                .unwrap_or_else(|| "Reka Bytes".into()),
-        ),
+        Some(account) => Account::SignedIn(Profile::from(&account)),
         None => Account::SignedOut,
     }
 }
@@ -415,25 +432,33 @@ fn account() -> Account {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workspace = match std::env::args_os().nth(1) {
         Some(path) => PathBuf::from(path).canonicalize()?,
-        None => std::env::current_dir()?,
+        None => desktop::standalone_workspace()
+            .map_err(|error| std::io::Error::other(error.to_string()))?,
     };
     if !workspace.is_dir() {
         return Err("Pass the path to a workspace directory".into());
     }
 
-    Application::new()
+    gpui_kit::application()
         .with_assets(BrandAssets)
         .run(move |cx: &mut App| {
-            gpui_component::init(cx);
+            gpui_kit::init(cx);
+            cx.on_app_quit(|_| {
+                desktop::dev_server::stop_all();
+                desktop::jobs::stop_all();
+                std::future::ready(())
+            })
+            .detach();
             composer::bind_keys(cx);
             workspace::bind_search_keys(cx);
             gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
             gpui_component::Theme::global_mut(cx).overlay = gpui::rgba(0x000000a6).into();
-            let bounds = Bounds::centered(None, gpui::size(px(820.), px(580.)), cx);
-            let window = cx.open_window(
+            let window_width = px(900.);
+            let bounds = Bounds::centered(None, gpui::size(window_width, px(580.)), cx);
+            let window = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(gpui::size(px(720.), px(0.))),
+                    window_min_size: Some(gpui::size(window_width, px(0.))),
                     titlebar: Some(gpui::TitlebarOptions {
                         title: Some("Hibi".into()),
                         appears_transparent: INSET_TITLEBAR,
@@ -442,21 +467,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }),
                     ..Default::default()
                 },
-                |window, cx| {
-                    let view = cx.new(|cx| HibiWindow::new(workspace, window, cx));
-                    let frame = cx.new(|_| HibiFrame(view));
-                    cx.new(|cx| gpui_component::Root::new(frame, window, cx))
-                },
+                cx,
+                move |window, cx| cx.new(|cx| HibiWindow::new(workspace, window, cx)),
             );
 
-            match window {
-                Ok(_) => cx.activate(true),
-                Err(error) => {
-                    eprintln!("Couldn't open Hibi: {error}");
-                    cx.quit();
-                }
-            }
-            cx.on_window_closed(|cx| {
+            cx.spawn(async move |cx| {
+                let result = window.await;
+                cx.update(|cx| match result {
+                    Ok(_) => cx.activate(true),
+                    Err(error) => {
+                        eprintln!("Couldn't open Hibi: {error}");
+                        cx.quit();
+                    }
+                });
+            })
+            .detach();
+            cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
                 }

@@ -43,6 +43,10 @@ pub(crate) fn kind_from_header(header: &Value, path: &Path) -> Result<SessionKin
 pub enum Block {
     #[serde(rename = "text")]
     Text { text: String },
+    /// The model's reasoning for this turn. Kept for display and, where the
+    /// provider needs it, passed back through the raw provider data.
+    #[serde(rename = "thinking")]
+    Thinking { text: String },
     #[serde(rename = "image", rename_all = "camelCase")]
     Image { mime_type: String, data: String },
     #[serde(rename = "toolCall")]
@@ -110,6 +114,24 @@ pub struct Session {
     pub context: Option<u64>,
     /// A name the user gave the session, shown in place of its first message.
     pub name: Option<String>,
+    /// Set by compaction: where the visible conversation restarts, and how many
+    /// earlier messages the summary replaced. The retained tail below the
+    /// boundary stays in model context but is not shown as chat.
+    pub compacted: Option<Compaction>,
+}
+
+/// The compaction boundary of a session.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Compaction {
+    /// Index in `messages` where post-compaction turns begin. Everything from
+    /// the summary up to this index is kept for the model but hidden in the UI.
+    pub boundary: usize,
+    /// How many earlier messages the summary replaced.
+    pub summarized: usize,
+    /// The chat's automatic title from before the first compaction. The first
+    /// message is the summary afterwards, so the title can't come from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// A session name as stored: one trimmed line of at most 200 characters, or
@@ -238,6 +260,7 @@ impl Session {
             usage: json!({"input":0,"output":0,"cacheRead":0}),
             context: None,
             name: None,
+            compacted: None,
         })
     }
     /// Reads an owned session without starting an engine or preparing memory.
@@ -274,6 +297,11 @@ impl Session {
         session.steps = serde_json::from_value(head["steps"].clone()).unwrap_or_default();
         session.usage = head["usage"].clone();
         session.context = head["context"].as_u64();
+        session.compacted = head
+            .get("compacted")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+            .map_err(|_| "Invalid compaction boundary in session")?;
         session.name = head["name"].as_str().and_then(clean_name);
         for line in lines {
             let value: Value = serde_json::from_str(&line?)?;
@@ -304,7 +332,7 @@ impl Session {
         }
         Ok(session)
     }
-    pub(super) fn working_dir(&self) -> &Path {
+    pub(crate) fn working_dir(&self) -> &Path {
         self.working_repository.as_deref().unwrap_or(&self.cwd)
     }
 
@@ -373,6 +401,9 @@ impl Session {
         }
         if let Some(name) = &self.name {
             head["name"] = name.as_str().into();
+        }
+        if let Some(compacted) = &self.compacted {
+            head["compacted"] = json!(compacted);
         }
         let mut bytes = serde_json::to_vec(&head)?;
         bytes.push(b'\n');
@@ -594,6 +625,45 @@ mod tests {
         assert!(fs::read_to_string(&session.path)
             .unwrap()
             .contains("\"name\":\"Named\""));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn compaction_hides_the_summary_and_tail_and_survives_a_reload() {
+        let root = temp("compaction");
+        let mut session = Session::empty(root.clone(), SessionKind::Chat).unwrap();
+        let text = |value: &str| Message::User {
+            content: vec![Block::Text { text: value.into() }],
+        };
+        session.messages = vec![
+            text(
+                "Previous conversation summary:\nConversation summary for continuation. kept gist",
+            ),
+            text("tail question"),
+            text("tail answer"),
+            text("new question"),
+        ];
+        let (boundary, info) = crate::desktop::compaction_view(&session);
+        assert_eq!((boundary, info.is_some()), (0, false), "no compaction yet");
+
+        session.compacted = Some(Compaction {
+            boundary: 3,
+            summarized: 7,
+            title: Some("Original question".into()),
+        });
+        let (boundary, info) = crate::desktop::compaction_view(&session);
+        assert_eq!(boundary, 3, "the tail stays out of the visible chat");
+        let info = info.unwrap();
+        assert_eq!(info.summary, "kept gist");
+        assert_eq!(info.summarized, 7);
+
+        session.path = root.join("a.jsonl");
+        session.save().unwrap();
+        let reloaded = Session::load(session.path.clone(), root.clone()).unwrap();
+        let compacted = reloaded.compacted.clone().unwrap();
+        assert_eq!(compacted.boundary, 3);
+        assert_eq!(compacted.summarized, 7);
+        assert_eq!(compacted.title.as_deref(), Some("Original question"));
+        assert_eq!(crate::desktop::compaction_view(&reloaded).0, 3);
         fs::remove_dir_all(root).unwrap();
     }
 }

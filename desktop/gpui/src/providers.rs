@@ -12,6 +12,22 @@ pub(super) enum Event {
     CredentialsChanged,
 }
 
+/// The name shown for a provider everywhere: the Providers page and the model
+/// picker. Ids like `qwen-cloud` are internal; people see the plan's name.
+pub(crate) fn provider_label(id: &str) -> String {
+    match id {
+        "anthropic" => "Anthropic",
+        "openai" => "OpenAI",
+        "openai-chatgpt" => "ChatGPT plan",
+        "openrouter" => "OpenRouter",
+        "opencode-go" => "OpenCode Go",
+        "qwen-cloud" => "Qwen Cloud Token Plan",
+        "rooxcode" => "Rooxcode",
+        id => id,
+    }
+    .to_owned()
+}
+
 pub(super) struct Providers {
     list: Option<Result<Vec<ProviderInfo>, String>>,
     reka_connected: bool,
@@ -20,6 +36,10 @@ pub(super) struct Providers {
     browser: Option<oneshot::Sender<()>>,
     error: Option<String>,
     busy: bool,
+    local_open: bool,
+    local_name: Entity<InputState>,
+    local_url: Entity<InputState>,
+    local_key: Entity<InputState>,
 }
 
 impl EventEmitter<Event> for Providers {}
@@ -38,6 +58,15 @@ impl Providers {
             browser: None,
             error: None,
             busy: false,
+            local_open: false,
+            local_name: cx.new(|cx| InputState::new(window, cx).placeholder("Provider name")),
+            local_url: cx
+                .new(|cx| InputState::new(window, cx).placeholder("http://localhost:11434/v1")),
+            local_key: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder("API key (optional)")
+            }),
         }
     }
 
@@ -46,6 +75,10 @@ impl Providers {
             return;
         }
         self.run_change(None, cx);
+    }
+
+    pub(super) fn sign_out_reka(&mut self, cx: &mut Context<Self>) {
+        self.run_change(Some(Change::Disconnect("rooxcode".into())), cx);
     }
 
     fn edit_key(&mut self, provider: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -85,10 +118,17 @@ impl Providers {
         self.busy = true;
         self.error = None;
         let changed = change.is_some();
+        let adding_local = matches!(&change, Some(Change::AddLocal(_)));
         let task = cx.background_executor().spawn(async move {
             match change {
                 Some(Change::SaveKey { provider, key }) => desktop::save_api_key(&provider, &key),
                 Some(Change::Disconnect(provider)) => desktop::sign_out(&provider),
+                Some(Change::RemoveLocal(provider)) => desktop::remove_local_provider(&provider),
+                Some(Change::AddLocal(provider)) => tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })
+                    .and_then(|runtime| runtime.block_on(desktop::add_local_provider(provider))),
                 None => Ok(()),
             }
             .map_err(|error| error.to_string())
@@ -109,6 +149,9 @@ impl Providers {
                 this.list = Some(listing);
                 this.reka_connected = reka_connected;
                 this.error = outcome.as_ref().err().cloned();
+                if adding_local && outcome.is_ok() {
+                    this.local_open = false;
+                }
                 if changed && outcome.is_ok() {
                     cx.emit(Event::CredentialsChanged);
                 }
@@ -191,15 +234,90 @@ impl Providers {
         cx.notify();
     }
 
+    fn local_form(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(connection(
+                        "Local AI",
+                        "Discover models from a local server",
+                        false,
+                    ))
+                    .child(
+                        provider_button("toggle-local-provider")
+                            .label(if self.local_open {
+                                "Cancel"
+                            } else {
+                                "Add local AI"
+                            })
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.local_open = !this.local_open;
+                                this.error = None;
+                                for field in [&this.local_name, &this.local_url, &this.local_key] {
+                                    field.update(cx, |input, cx| input.set_value("", window, cx));
+                                }
+                                if this.local_open {
+                                    this.local_name
+                                        .update(cx, |input, cx| input.focus(window, cx));
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(self.local_open.then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(Input::new(&self.local_name).disabled(self.busy))
+                    .child(Input::new(&self.local_url).disabled(self.busy))
+                    .child(Input::new(&self.local_key).disabled(self.busy))
+                    .child(
+                        div().flex().justify_end().child(
+                            provider_button("add-local-provider")
+                                .label("Detect and add")
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let id = this.local_name.read(cx).value().trim().to_owned();
+                                    let base_url =
+                                        this.local_url.read(cx).value().trim().to_owned();
+                                    if id.is_empty() || base_url.is_empty() {
+                                        this.error =
+                                            Some("Enter a provider name and server URL.".into());
+                                        cx.notify();
+                                        return;
+                                    }
+                                    let key = this.local_key.read(cx).value().trim().to_owned();
+                                    this.run_change(
+                                        Some(Change::AddLocal(desktop::LocalProvider {
+                                            id,
+                                            base_url,
+                                            key,
+                                            api: "chat_completions".into(),
+                                            models: Vec::new(),
+                                            context_window: None,
+                                            discover_models: true,
+                                        })),
+                                        cx,
+                                    );
+                                })),
+                        ),
+                    )
+            }))
+    }
+
     fn row(&self, provider: &ProviderInfo, cx: &mut Context<Self>) -> gpui::Div {
-        let label = match provider.id.as_str() {
-            "anthropic" => "Anthropic",
-            "openai" => "OpenAI",
-            "openai-chatgpt" => "ChatGPT plan",
-            "openrouter" => "OpenRouter",
-            "opencode-go" => "OpenCode Go",
-            id => id,
-        };
+        let label = provider_label(provider.id.as_str());
         let id = provider.id.clone();
         let mut actions = div().flex().items_center().gap_2().flex_wrap();
         if provider.signed_in && !provider.local {
@@ -215,6 +333,17 @@ impl Providers {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.run_change(Some(Change::Disconnect(disconnect.clone())), cx);
                 })),
+            );
+        }
+        if provider.local {
+            let remove = id.clone();
+            actions = actions.child(
+                provider_button(gpui::SharedString::from(format!("remove-local-{id}")))
+                    .label("Remove")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_change(Some(Change::RemoveLocal(remove.clone())), cx);
+                    })),
             );
         }
         if provider.api_key {
@@ -263,7 +392,7 @@ impl Providers {
                     .gap_2()
                     .flex_wrap()
                     .child(connection(
-                        label,
+                        &label,
                         if provider.local {
                             "Local AI"
                         } else if provider.browser && self.browser.is_some() {
@@ -326,6 +455,8 @@ impl Providers {
 enum Change {
     SaveKey { provider: String, key: String },
     Disconnect(String),
+    AddLocal(desktop::LocalProvider),
+    RemoveLocal(String),
 }
 
 fn provider_button(id: impl Into<gpui::ElementId>) -> Button {
@@ -424,7 +555,7 @@ impl Render for Providers {
                     .disabled(self.busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if reka_connected {
-                            this.run_change(Some(Change::Disconnect("rooxcode".into())), cx);
+                            this.sign_out_reka(cx);
                         } else {
                             cx.emit(Event::OpenRekaSignIn);
                         }
@@ -454,6 +585,7 @@ impl Render for Providers {
             None => Some("Loading providers…".into()),
         };
 
+        local.push(self.local_form(cx));
         div()
             .flex()
             .flex_col()
@@ -471,7 +603,7 @@ impl Render for Providers {
             }))
             .child(section("Browser sign-in", browser))
             .children((!api_keys.is_empty()).then(|| section("API keys", api_keys)))
-            .children((!local.is_empty()).then(|| section("Local AI", local)))
+            .child(section("Local AI", local))
             .children(notice.map(|notice| {
                 div()
                     .px_1()

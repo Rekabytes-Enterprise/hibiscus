@@ -203,10 +203,39 @@ pub(in crate::engine) fn request_body(
     if provider.api == Api::Anthropic {
         cache_points(&mut body);
     }
+    let policy = crate::engine::thinking::Policy::for_model(provider, model);
     if thinking != "off" && model.reasoning && provider.api == Api::Responses {
         body["reasoning"] = json!({"effort":thinking});
     }
-    let policy = crate::engine::thinking::Policy::for_model(provider, model);
+    match policy {
+        crate::engine::thinking::Policy::Anthropic if thinking != "off" => {
+            let budget = match thinking {
+                "low" => 4096,
+                "medium" => 8192,
+                _ => 16384,
+            };
+            body["thinking"] = json!({"type":"enabled","budget_tokens":budget});
+            // Extended thinking needs room for the answer on top of the budget.
+            let room = body["max_tokens"].as_u64().unwrap_or(0);
+            if room <= budget {
+                body["max_tokens"] = json!(budget + 4096);
+            }
+        }
+        crate::engine::thinking::Policy::Qwen(efforts) => {
+            // Thinking-only Qwen models cannot be switched off, so "off" leaves
+            // the model's own default instead of sending a flag it may reject.
+            if thinking != "off" {
+                body["enable_thinking"] = json!(true);
+                if !efforts.is_empty() {
+                    body["reasoning_effort"] = json!(thinking);
+                }
+            }
+        }
+        crate::engine::thinking::Policy::ChatCompletions(_) if thinking != "off" => {
+            body["reasoning_effort"] = json!(thinking);
+        }
+        _ => {}
+    }
     if matches!(policy, crate::engine::thinking::Policy::Ornith) {
         // Ornith treats any effort other than "none" as enabling thinking.
         body["reasoning_effort"] = json!(if thinking == "on" { "low" } else { "none" });

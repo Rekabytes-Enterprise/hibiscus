@@ -409,7 +409,7 @@ fn verify_queued_message_promotion(root: &Path) {
         .send(json!({"type":"prompt","message":"QUEUE_PROMOTION_ACTIVE"}))
         .unwrap();
     engine
-        .send(json!({"type":"prompt","message":"Same words","streamingBehavior":"followUp"}))
+        .send(json!({"type":"prompt","message":"Same words","streamingBehavior":"followUp","queueOnly":true}))
         .unwrap();
     let first = queue_state(&mut engine, 1, false);
     engine
@@ -453,6 +453,22 @@ fn verify_queued_message_promotion(root: &Path) {
         user[2]["content"],
         json!([{"type":"text","text":"Same words"}])
     );
+
+    let late = rpc_response(
+        &mut engine,
+        json!({
+            "type": "prompt",
+            "message": "Must remain in the draft",
+            "streamingBehavior": "followUp",
+            "queueOnly": true
+        }),
+    );
+    assert_eq!(late["success"], false);
+    assert!(late["error"]
+        .as_str()
+        .unwrap()
+        .contains("previous run finished"));
+    assert_eq!(ask(&mut engine, json!({"type":"get_messages"})), history);
 
     let request = engine
         .send(json!({"type":"steer_queued_prompt","queueId":selected}))
@@ -807,7 +823,26 @@ fn desktop_api_runs_engines_per_workspace_saves_keys_and_aborts() {
         )["workingDirectory"],
         json!(external)
     );
-    assert!(prompt(&mut scoped, "VERIFY_EXTERNAL_DIRECTORY").contains("external-checkout"));
+    let events = prompt(&mut scoped, "VERIFY_EXTERNAL_DIRECTORY");
+    assert!(events.contains("external-checkout"));
+    let state = ask(&mut scoped, json!({"type":"get_state"}));
+    let preview =
+        hibiscus::desktop::chat_preview(&a, Path::new(state["sessionFile"].as_str().unwrap()))
+            .unwrap();
+    let bash = preview
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            hibiscus::desktop::ChatPreviewMessage::Tool(tool) => {
+                tool.activity.as_ref().filter(|_| tool.name == "bash")
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(bash.id, "external-directory");
+    assert_eq!(bash.target, "git rev-parse --show-toplevel");
+    assert!(bash.output.contains("external-checkout"));
+    assert!(bash.duration_ms.is_some());
     let events = prompt(&mut scoped, "BATCH_EXTERNAL_FIXTURE");
     let checkpoint = events
         .lines()

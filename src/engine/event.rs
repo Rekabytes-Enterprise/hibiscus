@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 pub enum Event<'a> {
     Started,
     Text(&'a str),
+    Thinking(&'a str),
     ProviderWaiting(bool),
     ThinkingReset,
     MemorySaved(crate::memory::manager::Scope),
@@ -31,6 +32,9 @@ impl Event<'_> {
             Self::Started => json!({"type":"agent_start"}),
             Self::Text(delta) => {
                 json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":delta}})
+            }
+            Self::Thinking(delta) => {
+                json!({"type":"thinking_update","delta":delta})
             }
             Self::ProviderWaiting(waiting) => {
                 json!({"type":"provider_status","provider":"rooxcode","waiting":waiting})

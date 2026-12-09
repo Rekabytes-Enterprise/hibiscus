@@ -33,6 +33,8 @@ enum Command {
         images: Vec<Image>,
         #[serde(default, rename = "streamingBehavior")]
         streaming_behavior: Option<String>,
+        #[serde(default, rename = "queueOnly")]
+        queue_only: bool,
     },
     GetState,
     SetWorkingRepository {
@@ -324,6 +326,7 @@ async fn serve_async(
                 message,
                 images,
                 streaming_behavior,
+                queue_only,
             } => {
                 let valid = message.len() <= 65536
                     && images.len() <= 4
@@ -378,27 +381,45 @@ async fn serve_async(
                     emit(&out, failure(&id, &message)).await?;
                     continue;
                 }
-                if busy {
-                    if !matches!(streaming_behavior.as_deref(), Some("steer" | "followUp"))
-                        || queue.lock().unwrap().items.len() >= 16
-                    {
-                        emit(&out, failure(&id, "Agent is busy or its queue is full")).await?;
-                        continue;
+                let mut payload = Some((message, images));
+                let queue_result = {
+                    let mut q = queue.lock().unwrap();
+                    if q.running {
+                        Some(
+                            if !matches!(streaming_behavior.as_deref(), Some("steer" | "followUp"))
+                                || q.items.len() >= 16
+                            {
+                                Err("Agent is busy or its queue is full")
+                            } else {
+                                let (text, images) = payload.take().expect("prompt payload");
+                                q.push(Prompt {
+                                    queue_id: format!("{:x}", config::unique()),
+                                    text,
+                                    images,
+                                    steer: streaming_behavior.as_deref() == Some("steer"),
+                                });
+                                Ok(queued(&q))
+                            },
+                        )
+                    } else if queue_only {
+                        Some(Err(
+                            "The previous run finished. Send this message when you're ready.",
+                        ))
+                    } else {
+                        None
                     }
-                    let update = {
-                        let mut q = queue.lock().unwrap();
-                        q.push(Prompt {
-                            queue_id: format!("{:x}", config::unique()),
-                            text: message,
-                            images,
-                            steer: streaming_behavior.as_deref() == Some("steer"),
-                        });
-                        queued(&q)
-                    };
-                    emit(&out, response(&id, json!({}))).await?;
-                    emit(&out, update).await?;
+                };
+                if let Some(result) = queue_result {
+                    match result {
+                        Ok(update) => {
+                            emit(&out, response(&id, json!({}))).await?;
+                            emit(&out, update).await?;
+                        }
+                        Err(error) => emit(&out, failure(&id, error)).await?,
+                    }
                     continue;
                 }
+                let (message, images) = payload.expect("unqueued prompt payload");
                 if let Some(handle) = active.take() {
                     let _ = handle.await;
                 }
@@ -1127,6 +1148,13 @@ async fn run_turns(
                         );
                     }
                 }
+                let mut details = result["details"].clone();
+                if let Some(details) = details.as_object_mut() {
+                    details.insert(
+                        "durationMs".into(),
+                        json!(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
+                    );
+                }
                 let message = Message::ToolResult {
                     tool_call_id: id.clone(),
                     tool_name: name.clone(),
@@ -1144,7 +1172,7 @@ async fn run_turns(
                     )
                     .collect(),
                     is_error,
-                    details: result["details"].clone(),
+                    details,
                 };
                 {
                     let mut s = session.lock().unwrap();
@@ -1236,7 +1264,7 @@ async fn compact(
     if p.authentication == config::Authentication::Rooxcode {
         snapshot.save()?;
     }
-    let prompt=format!("Summarize this conversation for continuation. Preserve user requirements, decisions, changed files, verified results, unresolved work and tool outcomes. Do not execute tools. {}",instructions.unwrap_or(""));
+    let prompt=format!("Summarize this conversation for continuation as markdown with exactly these sections, each a heading followed by short bullets or one or two sentences: Goal, Decisions, Files touched, Verified, Unresolved. Preserve user requirements, decisions, changed files, verified results, unresolved work and tool outcomes. Omit a section only when nothing belongs in it. Do not execute tools. Do not preamble. {}",instructions.unwrap_or(""));
     let (reply, summary, tail) =
         super::context::summarize(p, m, &snapshot, &prompt, out, cancel).await?;
     if *cancel.borrow() {
@@ -1251,6 +1279,7 @@ async fn compact(
     if s.path.exists() {
         config::atomic(&archive, &std::fs::read(&s.path)?)?;
     }
+    let tail_len = tail.len();
     let mut updated = snapshot.clone();
     updated.messages = vec![Message::User {
         content: vec![Block::Text {
@@ -1258,6 +1287,24 @@ async fn compact(
         }],
     }];
     updated.messages.extend(tail);
+    // Keep the title the chat had, since its first message becomes the summary.
+    let title = snapshot
+        .compacted
+        .as_ref()
+        .and_then(|c| c.title.clone())
+        .or_else(|| {
+            snapshot.messages.iter().find_map(|m| match m {
+                Message::User { .. } => {
+                    Some(crate::chat::saved_sessions::one_line(&m.text())).filter(|t| !t.is_empty())
+                }
+                _ => None,
+            })
+        });
+    updated.compacted = Some(crate::engine::session::Compaction {
+        boundary: 1 + tail_len,
+        summarized: snapshot.messages.len().saturating_sub(tail_len),
+        title,
+    });
     record_usage(&mut updated, reply.input, reply.output, reply.cache);
     updated.context = None;
     updated.save()?;

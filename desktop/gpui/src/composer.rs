@@ -1,29 +1,96 @@
 use super::{
     attachments::Attachment,
-    chat_run::{Model, ModelCatalog},
+    chat_run::{ContextUsage, Model, ModelCatalog},
 };
 use gpui::{
-    div, prelude::*, px, rgb, Context, Entity, EventEmitter, IntoElement, Subscription, Task,
-    Window,
+    div, prelude::*, px, rgb, AnyElement, App, Context, Entity, EventEmitter, IntoElement,
+    SharedString, Subscription, Task, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
-    input::{Enter, Input, InputEvent, InputState},
-    popover::Popover,
+    input::{Enter, InputEvent, InputState, Textarea, TextareaState},
     tooltip::Tooltip,
-    Disableable as _, Selectable as _, Sizable as _,
+    Disableable as _, Sizable as _,
 };
 
-gpui::actions!(hibi_composer, [SendMessage]);
+mod picker;
+use picker::PickerPage;
+
+gpui::actions!(
+    hibi_composer,
+    [
+        SendMessage,
+        AcceptCommand,
+        PickerNext,
+        PickerPrevious,
+        PickerAccept
+    ]
+);
+
+/// What accepting a suggested command does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandKind {
+    /// Put the command in the draft, with a space for its argument.
+    Fill,
+    /// Open the memories modal.
+    Memories,
+}
+
+struct Command {
+    name: &'static str,
+    hint: &'static str,
+    kind: CommandKind,
+}
+
+/// The commands the composer offers. Only ones the desktop can actually run:
+/// the rest of the engine's slash commands belong to the terminal.
+const COMMANDS: &[Command] = &[
+    Command {
+        name: "/compact",
+        hint: "[instructions]",
+        kind: CommandKind::Fill,
+    },
+    Command {
+        name: "/memories",
+        hint: "saved memory",
+        kind: CommandKind::Memories,
+    },
+];
+
+/// The commands the draft is a prefix of. Nothing is offered before the slash.
+fn suggestions(text: &str) -> Vec<&'static Command> {
+    if !text.starts_with('/') {
+        return Vec::new();
+    }
+    COMMANDS
+        .iter()
+        .filter(|command| command.name.starts_with(text))
+        .collect()
+}
 
 pub(super) fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys([
         gpui::KeyBinding::new("enter", SendMessage, Some("HibiComposer > Input")),
         gpui::KeyBinding::new(
             "shift-enter",
-            Enter { secondary: false },
+            Enter {
+                secondary: false,
+                shift: true,
+            },
             Some("HibiComposer > Input"),
         ),
+        // The input binds Tab to indent. This binding is more specific and only
+        // matches while a command is offered, so Tab indents as usual otherwise.
+        gpui::KeyBinding::new(
+            "tab",
+            AcceptCommand,
+            Some("HibiComposer && command_suggested"),
+        ),
+        // The model picker's search field owns the ordinary input keys; these
+        // more specific bindings drive the list while the picker is open.
+        gpui::KeyBinding::new("down", PickerNext, Some("HibiModelPicker && picking")),
+        gpui::KeyBinding::new("up", PickerPrevious, Some("HibiModelPicker && picking")),
+        gpui::KeyBinding::new("enter", PickerAccept, Some("HibiModelPicker && picking")),
     ]);
 }
 
@@ -31,22 +98,42 @@ pub(super) enum Action {
     Send {
         text: String,
         attachments: Vec<Attachment>,
+        thinking: Option<String>,
     },
     Stop,
+    Queue(String),
     LoadModels,
     SelectModel(Model),
+    DetailsChanged,
+    OpenMemories,
 }
 
 pub(super) struct Composer {
-    draft: Entity<InputState>,
+    draft: Entity<TextareaState>,
+    suggestion: usize,
+    picker_search: Entity<InputState>,
+    picker_provider: Option<String>,
+    picker_index: usize,
     attachments: Vec<Attachment>,
     file_picker: Option<Task<()>>,
     running: bool,
+    queue_ready: bool,
+    queue_pending: bool,
+    waiting: bool,
+    rejected: Vec<String>,
     notice: Option<String>,
+    account_limit: Option<Option<u64>>,
+    context: Option<ContextUsage>,
+    inline_context: bool,
     model: Option<Model>,
-    model_open: bool,
+    picker_page: Option<PickerPage>,
+    thinking: Option<String>,
+    saved_thinking: Option<String>,
     catalog: Option<Result<ModelCatalog, String>>,
+    effort_thumb: f32,
+    effort_thumb_anim: Option<Task<()>>,
     _changes: Subscription,
+    _picker_changes: Subscription,
 }
 
 impl EventEmitter<Action> for Composer {}
@@ -54,7 +141,7 @@ impl EventEmitter<Action> for Composer {}
 impl Composer {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let draft = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(2, 6)
                 .placeholder("Message Hibi…")
         });
@@ -63,32 +150,151 @@ impl Composer {
                 cx.notify();
             }
         });
+        let picker_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models…"));
+        let picker_changes = cx.subscribe(&picker_search, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.picker_index = 0;
+                cx.notify();
+            }
+        });
         Self {
             draft,
+            suggestion: 0,
+            picker_search,
+            picker_provider: None,
+            picker_index: 0,
             attachments: Vec::new(),
             file_picker: None,
             running: false,
+            queue_ready: false,
+            queue_pending: false,
+            waiting: false,
+            rejected: Vec::new(),
             notice: None,
+            account_limit: None,
+            context: None,
+            inline_context: true,
             model: None,
-            model_open: false,
+            picker_page: None,
+            thinking: None,
+            saved_thinking: None,
             catalog: None,
+            effort_thumb: 0.,
+            effort_thumb_anim: None,
             _changes: changes,
+            _picker_changes: picker_changes,
         }
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.running {
-            cx.emit(Action::Stop);
-        } else {
-            let text = self.draft.read(cx).value();
-            if self.file_picker.is_none()
-                && (!text.trim().is_empty() || !self.attachments.is_empty())
-            {
-                cx.emit(Action::Send {
-                    text: text.to_string(),
-                    attachments: self.attachments.clone(),
-                });
+    /// The commands offered for the current draft.
+    fn suggested(&self, cx: &App) -> Vec<&'static Command> {
+        suggestions(self.draft.read(cx).value().as_str())
+    }
+
+    /// Runs the highlighted command: fills the draft, or opens what it names.
+    fn accept_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let list = self.suggested(cx);
+        let Some(command) = list.get(self.suggestion.min(list.len().saturating_sub(1))) else {
+            return;
+        };
+        let text = match command.kind {
+            CommandKind::Fill => format!("{} ", command.name),
+            CommandKind::Memories => {
+                cx.emit(Action::OpenMemories);
+                String::new()
             }
+        };
+        self.draft.update(cx, |draft, cx| {
+            draft.set_value(text, window, cx);
+        });
+        self.suggestion = 0;
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    /// One row per offered command. The highlighted row carries the Tab badge.
+    fn suggestion_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let list = self.suggested(cx);
+        let selected = self.suggestion.min(list.len().saturating_sub(1));
+        list.iter()
+            .enumerate()
+            .map(|(index, command)| {
+                let active = index == selected;
+                div()
+                    .id(("command-suggestion", index))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(if active { 0x5a5a5a } else { 0x3d3d3d }))
+                    .bg(rgb(if active { 0x2e2e2e } else { 0x242424 }))
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_index(0)
+                    .hover(|row| row.bg(rgb(0x333333)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(SharedString::from("monospace"))
+                            .text_color(rgb(0xe8e8e8))
+                            .child(command.name),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(0x8f8f8f))
+                            .child(command.hint),
+                    )
+                    .children(active.then(|| {
+                        div()
+                            .flex_none()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(rgb(0x454545))
+                            .bg(rgb(0x2c2c2c))
+                            .px(px(5.))
+                            .py(px(1.))
+                            .text_color(rgb(0xa8a8a8))
+                            .child("Tab")
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.suggestion = index;
+                        this.accept_suggestion(window, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // While the suggestion shows, Enter completes it rather than sending a
+        // half-typed command.
+        if !self.suggested(cx).is_empty() {
+            self.accept_suggestion(window, cx);
+            return;
+        }
+        let text = self.draft.read(cx).value().to_string();
+        if self.running {
+            if self.queue_ready && !self.queue_pending && !text.trim().is_empty() {
+                self.queue_pending = true;
+                cx.emit(Action::Queue(text));
+                cx.notify();
+            }
+        } else if self.file_picker.is_none()
+            && (!text.trim().is_empty() || !self.attachments.is_empty())
+        {
+            cx.emit(Action::Send {
+                text,
+                attachments: self.attachments.clone(),
+                thinking: self.thinking.clone(),
+            });
         }
     }
 
@@ -145,8 +351,12 @@ impl Composer {
 
     pub(super) fn started(&mut self, cx: &mut Context<Self>) {
         self.running = true;
-        self.model_open = false;
+        self.queue_ready = false;
+        self.queue_pending = false;
+        self.waiting = false;
+        self.picker_page = None;
         self.notice = None;
+        self.account_limit = None;
         cx.notify();
     }
 
@@ -156,8 +366,12 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.running = false;
-        if notice.is_none() {
+        let was_running = std::mem::replace(&mut self.running, false);
+        self.queue_ready = false;
+        self.queue_pending = false;
+        self.waiting = false;
+        if !was_running && notice.is_none() {
+            self.rejected.clear();
             self.file_picker.take();
             self.attachments.clear();
             self.draft
@@ -166,13 +380,138 @@ impl Composer {
         self.notice = notice;
         cx.notify();
     }
-    pub(super) fn reset_model(&mut self, cx: &mut Context<Self>) {
-        self.model_open = false;
-        self.show_model(None, cx);
+    pub(super) fn accepted(
+        &mut self,
+        clear_draft: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue_ready = true;
+        if clear_draft {
+            self.attachments.clear();
+            self.draft
+                .update(cx, |draft, cx| draft.set_value("", window, cx));
+        }
+        cx.notify();
     }
 
-    pub(super) fn show_model(&mut self, model: Option<(String, String)>, cx: &mut Context<Self>) {
+    pub(super) fn queue_reply(
+        &mut self,
+        reply: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue_pending = false;
+        match reply {
+            Ok(()) => {
+                self.notice = None;
+                self.draft
+                    .update(cx, |draft, cx| draft.set_value("", window, cx));
+                self.focus(window, cx);
+            }
+            Err(error) => self.notice = Some(error),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn notice(&mut self, notice: String, cx: &mut Context<Self>) {
+        self.notice = Some(notice);
+        cx.notify();
+    }
+
+    pub(super) fn rejected(&mut self, text: String, cx: &mut Context<Self>) {
+        self.rejected.push(text);
+        cx.notify();
+    }
+
+    pub(super) fn waiting(&mut self, waiting: bool, cx: &mut Context<Self>) {
+        self.waiting = waiting;
+        cx.notify();
+    }
+
+    pub(super) fn context(&mut self, context: Option<ContextUsage>, cx: &mut Context<Self>) {
+        self.context = context;
+        cx.notify();
+    }
+
+    pub(super) fn account_limit(&mut self, retry: Option<u64>, cx: &mut Context<Self>) {
+        self.account_limit = Some(retry);
+        cx.notify();
+    }
+
+    pub(super) fn set_inline_context(&mut self, inline: bool, cx: &mut Context<Self>) {
+        if self.inline_context != inline {
+            self.inline_context = inline;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn current_model(&self) -> Option<&Model> {
+        self.model.as_ref()
+    }
+
+    pub(super) fn extensions(&self) -> &[super::chat_run::ExtensionCommand] {
+        self.catalog
+            .as_ref()
+            .and_then(|catalog| catalog.as_ref().ok())
+            .map_or(&[], |catalog| catalog.extensions.as_slice())
+    }
+
+    pub(super) fn context_usage(&self) -> Option<ContextUsage> {
+        let catalog = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.as_ref().ok());
+        let mut usage = self
+            .context
+            .as_ref()
+            .or_else(|| catalog?.context.as_ref())?
+            .clone();
+        if let Some(selected) = catalog.and_then(|catalog| {
+            catalog
+                .models
+                .iter()
+                .find(|entry| Some(&entry.model) == self.model.as_ref())
+        }) {
+            if selected.context_window != usage.context_window {
+                usage.estimated = true;
+                usage.context_window = selected.context_window;
+            }
+        }
+        Some(usage)
+    }
+
+    fn context_label(&self) -> Option<String> {
+        if !self.inline_context {
+            return None;
+        }
+        let usage = self.context_usage()?;
+        let window = usage.context_window.filter(|window| *window != 0)?;
+        let tokens = usage.tokens?;
+        Some(format!(
+            "{}{:.0}% context",
+            if usage.estimated { "≈" } else { "" },
+            100.0 * tokens as f64 / window as f64
+        ))
+    }
+
+    pub(super) fn reset_model(&mut self, cx: &mut Context<Self>) {
+        self.picker_page = None;
+        self.catalog = None;
+        self.context = None;
+        self.account_limit = None;
+        self.show_model(None, None, cx);
+    }
+
+    pub(super) fn show_model(
+        &mut self,
+        model: Option<(String, String)>,
+        thinking: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.model = model.map(|(provider, id)| Model { provider, id });
+        self.thinking = None;
+        self.saved_thinking = thinking;
         cx.notify();
     }
 
@@ -187,154 +526,187 @@ impl Composer {
             }
         }
         self.catalog = Some(result);
+        if self
+            .thinking
+            .as_ref()
+            .is_some_and(|level| !self.thinking_levels().contains(level))
+            && self.catalog.as_ref().is_some_and(Result::is_ok)
+        {
+            self.thinking = None;
+            self.notice =
+                Some("That thinking level is no longer available. Using the model default.".into());
+        }
         cx.notify();
     }
 
     fn choose_model(&mut self, model: Model, cx: &mut Context<Self>) {
+        if self.model.as_ref() != Some(&model) {
+            self.thinking = None;
+            self.saved_thinking = None;
+            self.effort_thumb_anim = None;
+            self.effort_thumb = 0.;
+        }
         self.model = Some(model.clone());
-        self.model_open = false;
         cx.emit(Action::SelectModel(model));
         cx.notify();
     }
 
-    fn model_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = self
-            .model
+    fn thinking_levels(&self) -> &[String] {
+        self.catalog
             .as_ref()
-            .map_or("Choose model", |model| model.id.as_str());
-        let trigger = Button::new("model-picker-trigger")
-            .small()
-            .ghost()
-            .tooltip("Choose model")
-            .disabled(self.running)
-            .child(div().max_w(px(168.)).truncate().child(label.to_owned()));
-        let view = cx.entity();
-        let menu_view = view.clone();
-        Popover::new("model-picker")
-            .anchor(gpui::Corner::BottomRight)
-            .open(self.model_open && !self.running)
-            .on_open_change(move |open, _, cx| {
-                view.update(cx, |this, cx| {
-                    if this.running {
-                        return;
-                    }
-                    this.model_open = *open;
-                    if *open {
-                        this.catalog = None;
-                        cx.emit(Action::LoadModels);
-                    }
-                    cx.notify();
-                });
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|catalog| {
+                let model = self.model.as_ref()?;
+                catalog.models.iter().find(|entry| &entry.model == model)
             })
-            .trigger(trigger)
-            .content(move |_, _, cx| {
-                let composer = menu_view.read(cx);
-                let notice = match &composer.catalog {
-                    None => Some("Loading models…"),
-                    Some(Err(error)) => Some(error.as_str()),
-                    Some(Ok(catalog)) if catalog.models.is_empty() => Some(
-                        catalog
-                            .notice
-                            .as_deref()
-                            .unwrap_or("No models available. Sign in or configure a provider."),
-                    ),
-                    Some(Ok(catalog)) => catalog.notice.as_deref(),
-                };
-                div()
-                    .w(px(300.))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .px_2()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Models"),
-                    )
-                    .children(notice.map(|notice| {
-                        div()
-                            .px_2()
-                            .text_xs()
-                            .text_color(rgb(0xbcbcbc))
-                            .child(notice.to_owned())
-                    }))
-                    .children(
-                        composer
-                            .catalog
-                            .as_ref()
-                            .and_then(|catalog| catalog.as_ref().ok())
-                            .map(|catalog| {
-                                div()
-                                    .id("model-options")
-                                    .max_h(px(264.))
-                                    .overflow_y_scroll()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .children(catalog.models.iter().enumerate().map(
-                                        |(index, model)| {
-                                            let view = menu_view.clone();
-                                            let choice = model.clone();
-                                            Button::new(("choose-model", index))
-                                                .ghost()
-                                                .w_full()
-                                                .selected(composer.model.as_ref() == Some(model))
-                                                .justify_start()
-                                                .tooltip(format!(
-                                                    "{} / {}",
-                                                    model.provider, model.id
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .w(px(266.))
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .truncate()
-                                                                .child(model.id.clone()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_none()
-                                                                .max_w(px(80.))
-                                                                .truncate()
-                                                                .text_xs()
-                                                                .text_color(rgb(0xaaaaaa))
-                                                                .child(model.provider.clone()),
-                                                        ),
-                                                )
-                                                .on_click(move |_, _, cx| {
-                                                    view.update(cx, |this, cx| {
-                                                        this.choose_model(choice.clone(), cx);
-                                                    })
-                                                })
-                                        },
-                                    ))
-                            }),
-                    )
+            .map_or(&[], |entry| entry.thinking_levels.as_slice())
+    }
+
+    pub(super) fn current_thinking(&self) -> Option<&str> {
+        let levels = self.thinking_levels();
+        let catalog = self
+            .catalog
+            .as_ref()
+            .and_then(|result| result.as_ref().ok());
+        self.thinking
+            .as_deref()
+            .or(self
+                .saved_thinking
+                .as_deref()
+                .filter(|level| levels.is_empty() || levels.iter().any(|choice| choice == level)))
+            .or_else(|| {
+                let catalog = catalog?;
+                (catalog.current == self.model)
+                    .then_some(catalog.thinking.as_deref())
+                    .flatten()
+                    .filter(|level| levels.iter().any(|choice| choice == level))
             })
+            .or_else(|| levels.first().map(String::as_str))
+    }
+}
+
+fn retry_message(seconds: Option<u64>) -> String {
+    match seconds {
+        None => "Try again later.".into(),
+        Some(0) => "You can try again now.".into(),
+        Some(seconds) => {
+            let minutes = seconds.div_ceil(60);
+            if minutes >= 60 {
+                format!("Try again in {}h {}m.", minutes / 60, minutes % 60)
+            } else {
+                format!("Try again in {minutes}m.")
+            }
+        }
+    }
+}
+
+fn notice_text(
+    account_limit: Option<Option<u64>>,
+    notice: Option<&str>,
+) -> Option<(&'static str, String)> {
+    if let Some(retry) = account_limit {
+        return Some(("Rooxcode account limit reached", retry_message(retry)));
+    }
+    let notice = notice?;
+    if notice.starts_with("Rooxcode HTTP 429: rate limit or shared capacity is exhausted")
+        || notice.starts_with("Rooxcode HTTP 429: a temporary request rate limit was reached")
+    {
+        let retry = notice.split_once("Retry-After: ").and_then(|(_, value)| {
+            value
+                .split_once(" seconds")
+                .and_then(|(seconds, _)| seconds.parse().ok())
+        });
+        Some(("Rooxcode is limiting requests", retry_message(retry)))
+    } else {
+        Some(("Chat status", notice.into()))
+    }
+}
+
+impl Composer {
+    fn notice_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (title, body) = notice_text(self.account_limit, self.notice.as_deref())?;
+        Some(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(0x49423b))
+                .bg(rgb(0x282522))
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xeee1d0))
+                                        .child(title),
+                                )
+                                .child(div().text_sm().text_color(rgb(0xcac1b8)).child(body)),
+                        )
+                        .child(
+                            Button::new("dismiss-chat-notice")
+                                .small()
+                                .ghost()
+                                .label("×")
+                                .tooltip("Dismiss notice")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.account_limit = None;
+                                    this.notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .children(self.account_limit.is_some().then(|| {
+                    div().w_full().flex().child(
+                        Button::new("manage-rooxcode-usage")
+                            .small()
+                            .outline()
+                            .label("Get more usage ↗")
+                            .on_click(|_, _, cx| cx.open_url("https://rooxcode.reka-bytes.my")),
+                    )
+                })),
+        )
     }
 }
 
 impl Render for Composer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.running
-            || (self.file_picker.is_none()
-                && (!self.draft.read(cx).value().trim().is_empty()
-                    || !self.attachments.is_empty()));
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_text = !self.draft.read(cx).value().trim().is_empty();
+        let show_suggestions = !self.suggested(cx).is_empty();
+        let active = if self.running {
+            self.queue_ready && !self.queue_pending && has_text
+        } else {
+            self.file_picker.is_none() && (has_text || !self.attachments.is_empty())
+        };
         let can_attach = !self.running && self.file_picker.is_none();
         div()
-            .key_context("HibiComposer")
-            .on_action(cx.listener(|this, _: &SendMessage, _, cx| {
-                if !this.running {
-                    this.submit(cx);
-                }
+            .key_context(if show_suggestions {
+                "HibiComposer command_suggested"
+            } else {
+                "HibiComposer"
+            })
+            .on_action(cx.listener(|this, _: &SendMessage, window, cx| {
+                this.submit(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &AcceptCommand, window, cx| {
+                this.accept_suggestion(window, cx)
             }))
             .flex_none().px_6().pb_5().child(
             div()
@@ -344,12 +716,20 @@ impl Render for Composer {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .children(self.notice.as_ref().map(|notice| {
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0xe4e4e4))
-                        .child(notice.clone())
+                .children(self.notice_banner(cx))
+                .children(self.rejected.iter().enumerate().map(|(index, text)| {
+                    div().flex().items_center().gap_2().text_xs()
+                        .child(div().flex_1().min_w_0().truncate().child(text.clone()))
+                        .child(Button::new(("restore-queued", index)).small().ghost()
+                            .label("Restore draft").disabled(has_text || self.running)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let text = this.rejected.remove(index);
+                                this.draft.update(cx, |draft, cx| draft.set_value(text, window, cx));
+                                this.focus(window, cx);
+                                cx.notify();
+                            })))
                 }))
+                .children(self.suggestion_rows(cx))
                 .child(
                     div()
                         .rounded_xl()
@@ -385,22 +765,23 @@ impl Render for Composer {
                                 }))
                         }))
                         .child(
-                            Input::new(&self.draft)
+                            Textarea::new(&self.draft)
                                 .w_full()
                                 .appearance(false)
-                                .disabled(self.running),
+                                .disabled(self.running && (!self.queue_ready || self.queue_pending)),
                         )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
+                                .w_full()
+                                .gap_2()
                                 .pl_1()
                                 .pt_1()
                                 .child(
-                                    div().flex().items_center().gap_2()
+                                    div().flex_none().flex().items_center().gap_2()
                                         .child(
-                                            div().id("add-attachment").flex().items_center().justify_center()
+                                            div().id("add-attachment").flex_none().flex().items_center().justify_center()
                                                 .size(px(30.)).rounded_full().text_lg().text_color(rgb(0xaaaaaa))
                                                 .tooltip(|_, cx| cx.new(|_| Tooltip::new("Attach PDFs or images")).into())
                                                 .when(can_attach, |button| {
@@ -416,11 +797,14 @@ impl Render for Composer {
                                                 })
                                                 .child("+"),
                                         )
-                                        .children(self.running.then(|| div().text_xs().text_color(rgb(0xaaaaaa)).child("Working…"))),
                                 )
+                                .children(self.context_label().map(|label| div().flex_none().text_xs().text_color(rgb(0xaaaaaa)).child(label)))
+                                .child(div().flex_1().min_w_0().child(self.model_effort_picker(window, cx)))
                                 .child(
-                                    div().flex().items_center().gap_2()
-                                    .child(self.model_picker(cx))
+                                    div().flex_none().flex().items_center().gap_2()
+                                    .children(self.running.then(|| Button::new("stop-response")
+                                        .small().ghost().label("■").tooltip("Stop response")
+                                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Action::Stop)))))
                                     .child(
                                     div()
                                         .id("send-message")
@@ -431,7 +815,7 @@ impl Render for Composer {
                                         .rounded_full()
                                         .text_lg()
                                         .tooltip({
-                                            let label = if self.running { "Stop response" } else { "Send · Enter" };
+                                            let label = if self.running { "Queue message · Enter" } else { "Send · Enter" };
                                             move |_, cx| cx.new(|_| Tooltip::new(label)).into()
                                         })
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -447,26 +831,248 @@ impl Render for Composer {
                                                 .hover(|style| style.bg(rgb(0xffffff)))
                                                 .focus(|style| style.underline())
                                                 .on_click(
-                                                    cx.listener(|this, _, _, cx| this.submit(cx)),
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.submit(window, cx)
+                                                    }),
                                                 )
                                                 .on_key_down(cx.listener(
-                                                    |this, event: &gpui::KeyDownEvent, _, cx| {
+                                                    |this, event: &gpui::KeyDownEvent, window, cx| {
                                                         if !event.is_held
                                                             && matches!(
                                                                 event.keystroke.key.as_str(),
                                                                 "enter" | "space"
                                                             )
                                                         {
-                                                            this.submit(cx);
+                                                            this.submit(window, cx);
                                                         }
                                                     },
                                                 ))
                                         })
-                                        .child(if self.running { "■" } else { "↑" }),
+                                        .child(if self.running { "↳" } else { "↑" }),
                                     ),
                                 ),
                         ),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bind_keys, notice_text, suggestions, Composer};
+    use gpui::{point, prelude::*, px, size, Keystroke, TestAppContext, VisualTestContext};
+
+    #[test]
+    fn commands_are_offered_for_any_prefix_after_the_slash() {
+        let names = |text: &str| {
+            suggestions(text)
+                .iter()
+                .map(|command| command.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("/"), ["/compact", "/memories"]);
+        assert_eq!(names("/c"), ["/compact"]);
+        assert_eq!(names("/comp"), ["/compact"]);
+        assert_eq!(names("/compact"), ["/compact"]);
+        assert_eq!(names("/m"), ["/memories"]);
+        assert_eq!(names("/memories"), ["/memories"]);
+        for text in [
+            "",
+            "hello",
+            "compact",
+            "/compact ",
+            "/memories now",
+            "/x",
+            "//",
+        ] {
+            assert!(names(text).is_empty(), "{text:?} should offer nothing");
+        }
+    }
+
+    /// Draws the composer so the key context and action handlers are live.
+    fn draw_composer(cx: &mut VisualTestContext, composer: &gpui::Entity<Composer>) {
+        let composer = composer.clone();
+        cx.draw(
+            point(px(0.), px(0.)),
+            size(px(600.), px(200.)),
+            move |_, _| composer.into_any_element(),
+        );
+    }
+
+    fn set_draft(cx: &mut VisualTestContext, composer: &gpui::Entity<Composer>, text: &str) {
+        let text = text.to_owned();
+        cx.update(|window, cx| {
+            composer.update(cx, |composer, cx| {
+                composer
+                    .draft
+                    .update(cx, |draft, cx| draft.set_value(text, window, cx));
+                composer.focus(window, cx);
+            })
+        });
+        draw_composer(cx, composer);
+    }
+
+    fn draft(cx: &mut VisualTestContext, composer: &gpui::Entity<Composer>) -> String {
+        cx.update(|_, cx| composer.read(cx).draft.read(cx).value().to_string())
+    }
+
+    fn key(cx: &mut VisualTestContext, name: &'static str) -> bool {
+        let keystroke = Keystroke::parse(name).unwrap();
+        cx.update(|window, cx| window.dispatch_keystroke(keystroke, cx))
+    }
+
+    #[gpui::test]
+    fn tab_completes_the_offered_command_and_enter_still_sends(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_keys(cx);
+        });
+        let (composer, cx) = cx.add_window_view(Composer::new);
+
+        // "/" offers both; the first is highlighted, so Tab fills /compact.
+        set_draft(cx, &composer, "/");
+        assert!(key(cx, "tab"));
+        assert_eq!(draft(cx, &composer), "/compact ");
+
+        // Typing more of the name narrows to one command. /memories opens the
+        // modal and clears the draft instead of filling it.
+        set_draft(cx, &composer, "/m");
+        assert!(key(cx, "tab"));
+        assert_eq!(draft(cx, &composer), "");
+
+        // Enter completes too, rather than sending half a command.
+        set_draft(cx, &composer, "/comp");
+        assert!(key(cx, "enter"));
+        assert_eq!(draft(cx, &composer), "/compact ");
+
+        // With nothing offered, Tab indents and Enter still sends. Both keys
+        // must stay bound outside the suggestion context.
+        set_draft(cx, &composer, "hello");
+        assert!(key(cx, "tab"));
+        assert_eq!(draft(cx, &composer), "\thello");
+        assert!(
+            key(cx, "enter"),
+            "Enter must send when no command is offered"
+        );
+        assert_eq!(draft(cx, &composer), "\thello");
+    }
+
+    #[test]
+    fn rooxcode_throttling_and_account_limits_are_distinct() {
+        let notice = "Rooxcode HTTP 429: rate limit or shared capacity is exhausted. Nothing was retried or switched automatically. Retry-After: 71584 seconds; retry manually later.";
+        assert_eq!(
+            notice_text(None, Some(notice)),
+            Some((
+                "Rooxcode is limiting requests",
+                "Try again in 19h 54m.".into()
+            ))
+        );
+        assert_eq!(
+            notice_text(Some(Some(61)), Some(notice)),
+            Some(("Rooxcode account limit reached", "Try again in 2m.".into()))
+        );
+        let quota = "Rooxcode HTTP 429: the shared daily quota is exhausted.";
+        assert_eq!(notice_text(None, Some(quota)).unwrap().1, quota);
+    }
+    #[gpui::test]
+    fn choosing_a_model_renders_the_row_without_a_hover_conflict(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (composer, cx) = cx.add_window_view(Composer::new);
+        let model = super::Model {
+            provider: "qwen-cloud".into(),
+            id: "qwen3.8-flash".into(),
+        };
+        cx.update(|_, cx| {
+            composer.update(cx, |c, _| {
+                c.catalog = Some(Ok(super::ModelCatalog {
+                    models: vec![crate::chat_run::CatalogModel {
+                        model: model.clone(),
+                        thinking_levels: vec![
+                            "off".into(),
+                            "low".into(),
+                            "medium".into(),
+                            "high".into(),
+                        ],
+                        context_window: None,
+                        reasoning: true,
+                        images: false,
+                    }],
+                    thinking: None,
+                    context: None,
+                    current: None,
+                    notice: None,
+                    extensions: vec![],
+                }));
+            })
+        });
+        cx.update(|_, cx| {
+            composer.update(cx, |c, cx| {
+                c.choose_model(model.clone(), cx);
+                // The popover's deferred surface cannot be prepainted across
+                // manual test draws, so verify the closed-picker render here.
+                c.picker_page = None;
+            })
+        });
+        draw_composer(cx, &composer);
+        draw_composer(cx, &composer);
+    }
+    #[gpui::test]
+    fn the_picker_filters_by_provider_and_search(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (composer, cx) = cx.add_window_view(Composer::new);
+        let entry = |provider: &str, id: &str| crate::chat_run::CatalogModel {
+            model: super::Model {
+                provider: provider.into(),
+                id: id.into(),
+            },
+            thinking_levels: vec![],
+            context_window: None,
+            reasoning: false,
+            images: false,
+        };
+        cx.update(|_, cx| {
+            composer.update(cx, |c, _| {
+                c.catalog = Some(Ok(super::ModelCatalog {
+                    models: vec![
+                        entry("qwen-cloud", "qwen3.8-flash"),
+                        entry("qwen-cloud", "qwen4-max"),
+                        entry("rooxcode", "Omni-v1-flash"),
+                    ],
+                    thinking: None,
+                    context: None,
+                    current: None,
+                    notice: None,
+                    extensions: vec![],
+                }));
+            })
+        });
+        let ids = |cx: &mut VisualTestContext| -> Vec<String> {
+            cx.update(|_, cx| {
+                composer
+                    .read(cx)
+                    .picker_entries(cx)
+                    .iter()
+                    .map(|e| e.model.id.clone())
+                    .collect()
+            })
+        };
+        assert_eq!(ids(cx).len(), 3, "All shows everything");
+        cx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.picker_search
+                    .update(cx, |s, cx| s.set_value("flash", window, cx));
+            })
+        });
+        assert_eq!(ids(cx), ["qwen3.8-flash", "Omni-v1-flash"]);
+        cx.update(|_, cx| {
+            composer.update(cx, |c, _| {
+                c.picker_provider = Some("qwen-cloud".into());
+            })
+        });
+        assert_eq!(ids(cx), ["qwen3.8-flash"], "search stays inside the chip");
+        assert_eq!(
+            cx.update(|_, cx| composer.read(cx).picker_providers()),
+            vec![("qwen-cloud".to_string(), 2), ("rooxcode".to_string(), 1)]
+        );
     }
 }

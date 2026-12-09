@@ -209,6 +209,7 @@ fn parse(mut raw: serde_json::Value) -> Result<Config> {
     if let Ok(id) = std::env::var("HIBISCUS_MODEL") {
         config.model = Some(id);
     }
+    super::catalog::fill_context_windows(&mut config.providers);
     Ok(config)
 }
 

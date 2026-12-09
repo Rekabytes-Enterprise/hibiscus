@@ -302,6 +302,7 @@ fn chatgpt_plan_body_streams_explicit_history_without_a_storage_or_output_limit_
         usage: Value::Null,
         context: None,
         name: None,
+        compacted: None,
     };
     let (route, body) = request_body(
         &provider,
@@ -318,4 +319,72 @@ fn chatgpt_plan_body_streams_explicit_history_without_a_storage_or_output_limit_
     assert_eq!(body["input"][0]["role"], "user");
     assert!(body.get("max_output_tokens").is_none());
     assert!(body.get("previous_response_id").is_none());
+}
+
+#[test]
+fn reasoning_is_captured_on_every_api_and_kept_for_history() {
+    let thinking_of = |reply: &Reply| -> String {
+        match &reply.message {
+            Message::Assistant { content, .. } => content
+                .iter()
+                .find_map(|block| match block {
+                    Block::Thinking { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    };
+    let raw_of = |reply: &Reply| -> Value {
+        match &reply.message {
+            Message::Assistant { provider_data, .. } => provider_data.clone().unwrap(),
+            _ => Value::Null,
+        }
+    };
+
+    let stream = chat_round(&[
+        json!({"choices":[{"delta":{"reasoning_content":"weigh "}}]}),
+        json!({"choices":[{"delta":{"reasoning_content":"options"}}]}),
+        text("done", Some("stop")),
+    ]);
+    let reply = stream.reply(&Api::ChatCompletions).unwrap();
+    assert_eq!(thinking_of(&reply), "weigh options");
+    assert_eq!(
+        raw_of(&reply)["message"]["reasoning_content"],
+        "weigh options",
+        "history must carry the reasoning back for Qwen-style continuity"
+    );
+
+    let mut stream = Stream::default();
+    for event in [
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"answer"}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}),
+        json!({"type":"message_stop"}),
+    ] {
+        stream.observe(&Api::Anthropic, &event).unwrap();
+    }
+    let reply = stream.reply(&Api::Anthropic).unwrap();
+    assert_eq!(thinking_of(&reply), "plan");
+    let raw = raw_of(&reply);
+    assert_eq!(raw["items"][0]["signature"], "sig", "signature passes back");
+
+    let mut stream = Stream::default();
+    stream
+        .observe(
+            &Api::Responses,
+            &json!({"type":"response.reasoning_summary_text.delta","delta":"think"}),
+        )
+        .unwrap();
+    stream
+        .observe(
+            &Api::Responses,
+            &json!({"type":"response.completed","response":{"status":"completed","output":[],"usage":{}}}),
+        )
+        .unwrap();
+    let reply = stream.reply(&Api::Responses).unwrap();
+    assert_eq!(thinking_of(&reply), "think");
 }

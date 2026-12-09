@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub(super) struct Stream {
     pub(super) text: String,
+    pub(super) thinking: String,
     pub(super) calls: BTreeMap<u64, (String, String, String)>,
     pub(super) blocks: BTreeMap<u64, Value>,
     pub(super) raw: Vec<Value>,
@@ -36,6 +37,11 @@ impl Stream {
             Api::Responses => match v["type"].as_str() {
                 Some("response.output_text.delta") => {
                     delta = v["delta"].as_str().map(str::to_owned)
+                }
+                Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
+                    if let Some(t) = v["delta"].as_str() {
+                        self.thinking.push_str(t);
+                    }
                 }
                 Some("response.completed" | "response.done") => {
                     if v["response"]["status"] != "completed" {
@@ -93,6 +99,19 @@ impl Stream {
                             let previous = b["text"].as_str().ok_or("Invalid text block")?;
                             b["text"] = json!(format!("{previous}{t}"));
                         }
+                        Some("thinking_delta") => {
+                            let t = d["thinking"].as_str().ok_or("Invalid thinking delta")?;
+                            self.thinking.push_str(t);
+                            let b = self.blocks.get_mut(&i).ok_or("Unknown content block")?;
+                            let previous = b["thinking"].as_str().unwrap_or_default();
+                            b["thinking"] = json!(format!("{previous}{t}"));
+                        }
+                        Some("signature_delta") => {
+                            let t = d["signature"].as_str().ok_or("Invalid signature delta")?;
+                            let b = self.blocks.get_mut(&i).ok_or("Unknown content block")?;
+                            let previous = b["signature"].as_str().unwrap_or_default();
+                            b["signature"] = json!(format!("{previous}{t}"));
+                        }
                         Some("input_json_delta") => {
                             self.calls
                                 .get_mut(&i)
@@ -139,6 +158,9 @@ impl Stream {
                 }
                 if let Some(c) = v["choices"].as_array().and_then(|c| c.first()) {
                     delta = c["delta"]["content"].as_str().map(str::to_owned);
+                    if let Some(t) = c["delta"]["reasoning_content"].as_str() {
+                        self.thinking.push_str(t);
+                    }
                     if let Some(reason) = c["finish_reason"].as_str() {
                         self.finish = reason.into();
                     }
@@ -165,6 +187,9 @@ impl Stream {
             if self.text.len() > 8 * 1024 * 1024 {
                 return Err("Response exceeds 8 MiB".into());
             }
+        }
+        if self.thinking.len() > 8 * 1024 * 1024 {
+            return Err("Reasoning exceeds 8 MiB".into());
         }
         if self.calls.values().any(|c| c.2.len() > 1024 * 1024) || self.calls.len() > 128 {
             return Err("Tool-call response exceeds bounds".into());
@@ -213,6 +238,14 @@ impl Stream {
                         _ => {}
                     }
                 }
+                if !self.thinking.is_empty() {
+                    blocks.insert(
+                        0,
+                        Block::Thinking {
+                            text: self.thinking.clone(),
+                        },
+                    );
+                }
                 json!({"api":"responses","items":self.raw})
             }
             Api::Anthropic => {
@@ -244,6 +277,14 @@ impl Stream {
                         },
                     );
                 }
+                if !self.thinking.is_empty() {
+                    blocks.insert(
+                        0,
+                        Block::Thinking {
+                            text: self.thinking.clone(),
+                        },
+                    );
+                }
                 json!({"api":"anthropic","items":self.blocks.into_values().collect::<Vec<_>>()})
             }
             Api::ChatCompletions => {
@@ -254,6 +295,11 @@ impl Stream {
                     "length" => return Err("A tool call exceeded the provider output limit and was not executed.".into()),
                     "content_filter" => return Err("Provider blocked the response under its content policy; nothing was committed.".into()),
                     _ => return Err("Provider response was truncated or incomplete".into()),
+                }
+                if !self.thinking.is_empty() {
+                    blocks.push(Block::Thinking {
+                        text: self.thinking.clone(),
+                    });
                 }
                 if !self.text.is_empty() {
                     blocks.push(Block::Text {
@@ -277,6 +323,9 @@ impl Stream {
                     });
                 }
                 let mut message = json!({"role":"assistant","content":self.text});
+                if !self.thinking.is_empty() {
+                    message["reasoning_content"] = json!(self.thinking);
+                }
                 if !calls.is_empty() {
                     message["tool_calls"] = json!(calls);
                 }

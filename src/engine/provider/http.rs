@@ -81,6 +81,7 @@ pub(super) async fn stream_response(
     let anonymous = provider.authentication == Authentication::Rooxcode;
     let chatgpt_plan = provider.authentication == Authentication::ChatGptPlan;
     let mut decoder = Decoder::default();
+    let mut thinking_len = 0usize;
     let mut state = Stream::default();
     let mut capacity = Capacity::Pending;
     let mut chat_output = false;
@@ -142,6 +143,10 @@ pub(super) async fn stream_response(
                 continue;
             }
             let delta = state.observe(&provider.api, &event)?;
+            if state.thinking.len() > thinking_len {
+                emit(out, Event::Thinking(&state.thinking[thinking_len..]).wire()).await?;
+                thinking_len = state.thinking.len();
+            }
             if anonymous
                 && capacity != Capacity::Started
                 && crate::engine::rooxcode::model_output(&event)

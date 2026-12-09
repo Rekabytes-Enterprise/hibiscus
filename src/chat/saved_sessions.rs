@@ -279,16 +279,32 @@ fn inspect(path: &Path, cwd: &Path, cancelled: &AtomicBool) -> Result<Option<Ses
     if message_count == 0 && kind == SessionKind::Chat {
         return Ok(None);
     }
+    // After a compaction the first message is the summary, so the title kept
+    // at compaction stands in for it.
+    let compacted = header
+        .get("compacted")
+        .map(|c| c["title"].as_str().unwrap_or("Compacted chat").to_owned());
     Ok(Some((
-        named.or(title).or(first).unwrap_or_else(|| {
-            if kind == SessionKind::Canvas {
-                "Untitled Canvas".into()
-            } else {
-                "(no messages)".into()
-            }
-        }),
+        named
+            .or(title)
+            .or(compacted)
+            .or(first)
+            .map(|t| one_line(&t))
+            .unwrap_or_else(|| {
+                if kind == SessionKind::Canvas {
+                    "Untitled Canvas".into()
+                } else {
+                    "(no messages)".into()
+                }
+            }),
         kind,
     )))
+}
+
+/// A title as one line: runs of spaces and newlines become one space, so a
+/// multi-line first message can't spill out of a one-line title row.
+pub(crate) fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn text(content: &Value) -> Option<String> {
@@ -440,6 +456,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(list_in_dir(&root, &root).unwrap()[0].title, "Named");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compacted_chats_keep_their_title_and_titles_are_one_line() {
+        let root = std::env::temp_dir().join(format!(
+            "hibiscus-compacted-title-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let summary = json!({"type":"message","message":{"role":"user","content":"Previous conversation summary:\n# Goal\n- Research"}});
+        for (file, header, message) in [
+            (
+                "a.jsonl",
+                json!({"type":"session","id":"a","cwd":root,"compacted":{"boundary":1,"summarized":9,"title":"Research OpenBot"}}),
+                summary.clone(),
+            ),
+            (
+                "b.jsonl",
+                json!({"type":"session","id":"b","cwd":root,"compacted":{"boundary":1,"summarized":9}}),
+                summary.clone(),
+            ),
+            (
+                "c.jsonl",
+                json!({"type":"session","id":"c","cwd":root}),
+                json!({"type":"message","message":{"role":"user","content":"Fix the\n\n  header\ttitle"}}),
+            ),
+        ] {
+            fs::write(root.join(file), format!("{header}\n{message}\n")).unwrap();
+        }
+        let mut titles: Vec<String> = list_in_dir(&root, &root)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.title)
+            .collect();
+        titles.sort();
+        assert_eq!(
+            titles,
+            ["Compacted chat", "Fix the header title", "Research OpenBot"]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

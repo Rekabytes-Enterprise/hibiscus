@@ -33,8 +33,27 @@ pub(super) enum Policy<'a> {
     Rooxcode(&'a [ReasoningEffort]),
     /// Efforts the plan catalog lists for the model; empty means low, medium and high.
     Responses(&'a [ReasoningEffort]),
+    /// Chat Completions catalogs (OpenCode Go, OpenRouter) that advertise efforts.
+    ChatCompletions(&'a [ReasoningEffort]),
+    /// Qwen hybrid thinking: an on/off switch plus per-model effort levels.
+    Qwen(&'a [ReasoningEffort]),
+    /// Anthropic extended thinking, requested as a token budget.
+    Anthropic,
     Ornith,
     Disabled,
+}
+
+/// Whether a provider is Alibaba's Qwen cloud (Model Studio / Token Plan).
+pub(super) fn is_qwen(provider: &Provider) -> bool {
+    let id = provider.id.to_ascii_lowercase();
+    id.contains("qwen")
+        || id.contains("dashscope")
+        || id.contains("token-plan")
+        || reqwest::Url::parse(&provider.base_url).is_ok_and(|url| {
+            url.host_str().is_some_and(|host| {
+                host.ends_with("maas.aliyuncs.com") || host.contains("dashscope")
+            })
+        })
 }
 
 impl<'a> Policy<'a> {
@@ -62,6 +81,18 @@ impl<'a> Policy<'a> {
             && reqwest::Url::parse(&provider.base_url).is_ok_and(|url| config::private(&url))
         {
             Self::Ornith
+        } else if model.reasoning && provider.api == Api::ChatCompletions && is_qwen(provider) {
+            Self::Qwen(&model.reasoning_efforts)
+        } else if model.reasoning
+            && provider.api == Api::ChatCompletions
+            && matches!(
+                provider.authentication,
+                Authentication::ApiKey | Authentication::Local
+            )
+        {
+            Self::ChatCompletions(&model.reasoning_efforts)
+        } else if model.reasoning && provider.api == Api::Anthropic {
+            Self::Anthropic
         } else {
             Self::Disabled
         }
@@ -76,6 +107,11 @@ impl<'a> Policy<'a> {
             Self::Responses(efforts) => std::iter::once("off")
                 .chain(efforts.iter().map(|effort| effort.as_str()))
                 .collect(),
+            Self::ChatCompletions([]) | Self::Qwen([]) => vec!["off", "low", "medium", "high"],
+            Self::ChatCompletions(efforts) | Self::Qwen(efforts) => std::iter::once("off")
+                .chain(efforts.iter().map(|effort| effort.as_str()))
+                .collect(),
+            Self::Anthropic => vec!["off", "low", "medium", "high"],
             Self::Ornith => vec!["off", "on"],
             Self::Disabled => vec!["off"],
         }
@@ -85,7 +121,9 @@ impl<'a> Policy<'a> {
         level == "off"
             || match self {
                 Self::Rooxcode(efforts) => efforts.iter().any(|effort| effort.as_str() == level),
-                Self::Responses(_) => self.levels().contains(&level),
+                Self::Responses(_) | Self::ChatCompletions(_) | Self::Qwen(_) | Self::Anthropic => {
+                    self.levels().contains(&level)
+                }
                 Self::Ornith => level == "on",
                 Self::Disabled => false,
             }
@@ -124,10 +162,53 @@ mod tests {
         model.reasoning = false;
         assert_eq!(Policy::for_model(&provider, &model).levels(), ["off"]);
         model.reasoning = true;
+        // Ornith's on/off policy is local-only; elsewhere a reasoning model on
+        // Chat Completions gets the ordinary effort list instead of nothing.
         provider.id = "another-local-provider".into();
-        assert_eq!(Policy::for_model(&provider, &model).levels(), ["off"]);
+        assert_eq!(
+            Policy::for_model(&provider, &model).levels(),
+            ["off", "low", "medium", "high"]
+        );
         provider.id = "ornith".into();
         provider.base_url = "https://example.org/v1".into();
+        assert_eq!(
+            Policy::for_model(&provider, &model).levels(),
+            ["off", "low", "medium", "high"]
+        );
+    }
+
+    #[test]
+    fn catalog_efforts_and_qwen_and_anthropic_get_real_selections() {
+        let mut provider: Provider = serde_json::from_value(serde_json::json!({
+            "id":"opencode-go", "baseUrl":"https://opencode.ai/inference/go/openai/v1", "api":"chat_completions"
+        }))
+        .unwrap();
+        let mut model: Model = serde_json::from_value(serde_json::json!({
+            "id":"model","reasoning":true,"reasoningEfforts":["low","high"]
+        }))
+        .unwrap();
+        assert_eq!(
+            Policy::for_model(&provider, &model).levels(),
+            ["off", "low", "high"]
+        );
+        provider.id = "qwen-cloud".into();
+        provider.base_url =
+            "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1".into();
+        assert!(matches!(
+            Policy::for_model(&provider, &model),
+            Policy::Qwen(_)
+        ));
+        assert_eq!(
+            Policy::for_model(&provider, &model).levels(),
+            ["off", "low", "high"]
+        );
+        provider.api = Api::Anthropic;
+        provider.base_url = "https://api.anthropic.com/v1".into();
+        assert_eq!(
+            Policy::for_model(&provider, &model).levels(),
+            ["off", "low", "medium", "high"]
+        );
+        model.reasoning = false;
         assert_eq!(Policy::for_model(&provider, &model).levels(), ["off"]);
     }
 

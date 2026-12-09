@@ -11,23 +11,18 @@ use tokio::{process::Command, sync::watch};
 /// The built-in tools. `cwd` is the session folder: when it is connected to
 /// WSL, the bash tool says it runs there.
 /// The bash tool; in the desktop app it can also start background jobs.
-fn bash(shell: String) -> Value {
+fn bash(shell: String, background_jobs: bool) -> Value {
     let mut properties = json!({"command":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":600},"description":{"type":"string","maxLength":200,"description":"A few words on what the command does, shown to the user, such as \"Run the tests\"."}});
     let mut description = shell;
     description.push_str(" Each call starts a fresh shell. Pass paths explicitly across calls. Shell variables, exports and directory changes do not carry over.");
     description.push_str(" For public documentation use hibiscus_evidence 'URL' 'short phrase' in this shell. For reports in a temp workspace append --claim ABSOLUTE_TASK_DIR CLAIM_LABEL to every call, using one stable label per question. Its JSON already contains the final URL and passage. Read it directly. A missing literal phrase returns a preview. Stop fetching once the passage answers the question.");
     description.push_str(" For an open-issue report use hibiscus_issues OWNER/REPO LIMIT ABSOLUTE_SCRATCH_DIR. It saves the rows and returns the snapshot path. Repeat calls with the same task directory reuse that snapshot. Pass --refresh only for a requested refresh. For a new scratch directory run mktemp -d \"$TMPDIR/hibiscus.XXXXXXXX\" when TMPDIR is set on POSIX, or mktemp -d and copy its printed path into subsequent commands.");
     properties["checks"] = json!({"type":"object","description":"Instead of command, run named foreground verification checks separately under one timeout. Each command must propagate failure. For failurePath, assert the expected failure so the assertion exits zero.","properties":{"unit":{"type":"string"},"entryPoint":{"type":"string"},"failurePath":{"type":"string"}},"additionalProperties":false});
-    if jobs() {
+    if background_jobs {
         properties["background"] = json!({"type":"boolean","description":"Start it as a background job and return at once. Use it for long commands such as a render, a test suite or a watcher, then check on it with the job tool."});
         description.push_str("\nSet background for commands that run long; they keep running between tool calls and show in the app's Background tasks pane.");
     }
     json!({"name":"bash","description":description,"parameters":{"type":"object","properties":properties,"oneOf":[{"required":["command"]},{"required":["checks"]}],"additionalProperties":false}})
-}
-
-/// Background jobs need the desktop app, which shows them and stops them on quit.
-fn jobs() -> bool {
-    agent_browser().is_some()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,6 +33,7 @@ pub(crate) enum Surface {
 }
 
 pub fn definitions(cwd: Option<&Path>, surface: Surface, verification_pending: bool) -> Vec<Value> {
+    let background_jobs = surface != Surface::Terminal;
     let shell = match cwd.and_then(crate::wsl::distro_for) {
         Some(distro) => crate::wsl::description(&distro),
         None => crate::sys::shell_description().to_owned(),
@@ -50,14 +46,14 @@ pub fn definitions(cwd: Option<&Path>, surface: Surface, verification_pending: b
         json!({"name":"write","description":"Write UTF-8 contents to a file. Creates parent directories. Replaces existing contents.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}),
         json!({"name":"edit","description":"Replace exactly one occurrence of oldText with newText. Fails if missing or ambiguous.","parameters":{"type":"object","properties":{"path":{"type":"string"},"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["path","oldText","newText"],"additionalProperties":false}}),
         batch_edit::definition(),
-        bash(shell),
+        bash(shell, background_jobs),
         super::goal::definition(verification_pending),
     ];
     if agent_browser().is_some() {
         definitions.push(json!({"name":"browser","description":"Drive a headless Chrome that the user watches in the app's browser pane. Pass one agent-browser command as args:\n- [\"open\",\"http://localhost:5173\"]\n- [\"snapshot\",\"-i\"] lists interactive elements with refs like @e1. Snapshot again after the page changes.\n- [\"click\",\"@e1\"], [\"fill\",\"@e2\",\"text\"], [\"press\",\"Enter\"], [\"get\",\"text\",\"body\"]\n- [\"console\"] shows log lines and [\"errors\"] uncaught exceptions.\n- [\"network\",\"requests\",\"--status\",\"400-599\"] lists failed requests (also --filter, --method, --type). [\"network\",\"request\",\"<id>\"] shows one request's body.\n- Logs keep the latest 100 entries. Add --clear to empty them before reproducing a problem.\n- [\"screenshot\"] returns the page as an image you can see. Add \"#app\" for one element or \"--full\" for the whole page. Use it to check layout, overlap, colours and blank areas.\nStart the project's server with dev_server, not bash.","parameters":{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},"timeout":{"type":"integer","minimum":1,"maximum":600}},"required":["args"],"additionalProperties":false}}));
         definitions.push(json!({"name":"dev_server","description":"Run the project's dev server in the background, one per folder. It keeps running between tool calls and shows in the browser pane.\n- start runs `command`, or the project's usual one (package.json dev or start script, Django, Rails, a static index.html), and returns its local URL. If a server is already running, it returns that one.\n- status reports it. output returns its last lines, where build errors show up. stop stops it.\nOpen the URL with the browser tool.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["start","status","output","stop"]},"command":{"type":"string","maxLength":4096},"lines":{"type":"integer","minimum":1,"maximum":500}},"required":["action"],"additionalProperties":false}}));
     }
-    if jobs() {
+    if background_jobs {
         definitions.push(json!({"name":"job","description":"Check on background jobs started with bash background.\n- list: every job in this folder and whether it is running.\n- output: a job's status and its last `lines` of output (default 50).\n- stop: stop a running job.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["list","output","stop"]},"id":{"type":"integer","minimum":1},"lines":{"type":"integer","minimum":1,"maximum":500}},"required":["action"],"additionalProperties":false}}));
     }
     if crate::video::ffmpeg().is_some() {
@@ -71,7 +67,7 @@ pub fn definitions(cwd: Option<&Path>, surface: Surface, verification_pending: b
         }));
     }
     if surface != Surface::Terminal {
-        definitions.push(json!({"name":"ask_user","description":"Ask the user when you need an answer before you can go on. Give each question 2 to 5 short suggested `options`. The user can also type an answer. Then end your turn. The answers arrive as the user's next message.","parameters":{"type":"object","properties":{"questions":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"question":{"type":"string","minLength":1,"maxLength":500},"options":{"type":"array","minItems":2,"maxItems":5,"items":{"type":"string","minLength":1,"maxLength":200}}},"required":["question","options"],"additionalProperties":false}}},"required":["questions"],"additionalProperties":false}}));
+        definitions.push(json!({"name":"ask_user","description":"Ask the user when you need an answer before you can go on. Give each question 2 to 5 short suggested `options`. Use optionDescriptions when the tradeoffs need explaining. Set multiSelect only when several choices can apply. The user can also type an answer. Then end your turn. The answers arrive as the user's next message.","parameters":{"type":"object","properties":{"questions":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"question":{"type":"string","minLength":1,"maxLength":500},"options":{"type":"array","minItems":2,"maxItems":5,"items":{"type":"string","minLength":1,"maxLength":200}},"optionDescriptions":{"type":"array","minItems":2,"maxItems":5,"items":{"type":"string","maxLength":300},"description":"Short descriptions in the same order as options. Use an empty string for an option with no description."},"multiSelect":{"type":"boolean","description":"Allow more than one answer. Defaults to false."}},"required":["question","options"],"additionalProperties":false}}},"required":["questions"],"additionalProperties":false}}));
     }
     if surface == Surface::Canvas {
         definitions.push(json!({"name":"storyboard","description":"Open a storyboard on the canvas for the user to review before any video is made. Each beat has the script `line` it goes with and an `svg`: a complete <svg> element, viewBox 0 0 1920 1080, with no scripts or external links.\n- Follow the style of any reference frames.\n- With a style, set each beat's `component` to the style body it uses. No two beats share one.\n- Send long storyboards in batches of up to 4: the first call without `from`, later calls with `from` set to the batch's first beat number (5, 9, …).\nThe user keeps or removes beats and confirms. Only then build the video.","parameters":{"type":"object","properties":{"title":{"type":"string","maxLength":200},"beats":{"type":"array","minItems":1,"maxItems":40,"items":{"type":"object","properties":{"line":{"type":"string","minLength":1,"maxLength":2000},"svg":{"type":"string","minLength":10,"maxLength":200000},"component":{"type":"string","maxLength":80}},"required":["line","svg"],"additionalProperties":false}},"from":{"type":"integer","minimum":1,"maximum":40}},"required":["beats"],"additionalProperties":false}}));
@@ -215,14 +211,8 @@ struct AnalyzeVideo {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Question {
-    question: String,
-    options: Vec<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AskUser {
-    questions: Vec<Question>,
+    questions: Vec<crate::desktop::ChatQuestion>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -446,7 +436,7 @@ pub fn validate(name: &str, args: &Value, surface: Surface) -> Result<()> {
                         .into(),
                 );
             }
-            if a.background == Some(true) && !jobs() {
+            if a.background == Some(true) && surface == Surface::Terminal {
                 return Err("Background jobs need the desktop app".into());
             }
         }
@@ -456,7 +446,7 @@ pub fn validate(name: &str, args: &Value, surface: Surface) -> Result<()> {
         "working_repository" if surface == Surface::Chat => {
             super::agent::working_repository_path(args)?;
         }
-        "job" => {
+        "job" if surface != Surface::Terminal => {
             let a: Job = serde_json::from_value(args.clone())?;
             if !["list", "output", "stop"].contains(&a.action.as_str())
                 || (a.action != "list" && a.id.is_none())
@@ -508,17 +498,12 @@ pub fn validate(name: &str, args: &Value, surface: Surface) -> Result<()> {
         }
         "ask_user" => {
             let a: AskUser = serde_json::from_value(args.clone())?;
-            let short = |s: &str, max: usize| !s.trim().is_empty() && s.len() <= max;
             if surface == Surface::Terminal
                 || !(1..=4).contains(&a.questions.len())
-                || a.questions.iter().any(|q| {
-                    !short(&q.question, 500)
-                        || !(2..=5).contains(&q.options.len())
-                        || q.options.iter().any(|o| !short(o, 200))
-                })
+                || a.questions.iter().any(|question| !question.is_valid())
             {
                 return Err(
-                    "ask_user takes 1 to 4 questions, each with 2 to 5 short options".into(),
+                    "ask_user takes 1 to 4 questions, each with 2 to 5 short options and one description per option if supplied".into(),
                 );
             }
         }
@@ -675,7 +660,7 @@ pub async fn execute(
                     a.path,
                     checkpoint_notice(&checkpoint)
                 ),
-                json!({"checkpoint":checkpoint}),
+                json!({"checkpoint":checkpoint,"editedPaths":[target]}),
             ))
         }
         "edit" => {
@@ -699,7 +684,7 @@ pub async fn execute(
                     checkpoint_notice(&checkpoint),
                     if normalized { "\nNote: matched a unique block using whitespace normalization." } else { "" }
                 ),
-                json!({"diff":diff,"addedLines":added,"removedLines":removed,"checkpoint":checkpoint}),
+                json!({"diff":diff,"addedLines":added,"removedLines":removed,"checkpoint":checkpoint,"editedPaths":[target]}),
             ))
         }
         "bash" => {
@@ -1197,6 +1182,36 @@ mod tests {
         READ_LINES,
     };
     #[test]
+    fn desktop_background_jobs_are_independent_of_browser_setup() {
+        use super::{definitions, Surface};
+        use serde_json::json;
+
+        for surface in [Surface::Chat, Surface::Canvas, Surface::Terminal] {
+            let expected = surface != Surface::Terminal;
+            let tools = definitions(None, surface, false);
+            let bash = tools.iter().find(|tool| tool["name"] == "bash").unwrap();
+            assert_eq!(
+                bash["parameters"]["properties"].get("background").is_some(),
+                expected
+            );
+            assert_eq!(tools.iter().any(|tool| tool["name"] == "job"), expected);
+            assert_eq!(
+                validate(
+                    "bash",
+                    &json!({"command":"echo test","background":true}),
+                    surface
+                )
+                .is_ok(),
+                expected
+            );
+            assert_eq!(
+                validate("job", &json!({"action":"list"}), surface).is_ok(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn browser_logs_keep_the_latest_entries() {
         let text = (1..=150)
             .map(|i| format!("[log] {i}"))
@@ -1240,6 +1255,17 @@ mod tests {
         assert!(ok(
             json!({"questions":[{"question":"Which language?","options":["English","Bahasa Melayu"]}]})
         ));
+        assert!(ok(json!({"questions":[{
+            "question":"Which checks apply?",
+            "options":["Unit","Integration"],
+            "optionDescriptions":["Fast local checks","Full service checks"],
+            "multiSelect":true
+        }]})));
+        assert!(!ok(json!({"questions":[{
+            "question":"Which checks apply?",
+            "options":["Unit","Integration"],
+            "optionDescriptions":["Missing description"]
+        }]})));
         assert!(!ok(json!({"questions":[]})));
         assert!(!ok(
             json!({"questions":[{"question":"Which?","options":["Only one"]}]})

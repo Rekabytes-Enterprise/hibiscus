@@ -13,13 +13,20 @@ struct Builtin {
     key_env: &'static str,
     key_page: &'static str,
 }
-const BUILTINS: [Builtin; 2] = [
+const BUILTINS: [Builtin; 3] = [
     Builtin {
         id: "openrouter",
         base_url: "https://openrouter.ai/api/v1",
         models_url: "https://openrouter.ai/api/v1/models",
         key_env: "OPENROUTER_API_KEY",
         key_page: "openrouter.ai/settings/keys",
+    },
+    Builtin {
+        id: "qwen-cloud",
+        base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+        models_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/models",
+        key_env: "DASHSCOPE_API_KEY",
+        key_page: "https://modelstudio.console.alibabacloud.com/",
     },
     Builtin {
         id: "opencode-go",
@@ -115,7 +122,67 @@ pub(super) async fn refresh(config: &mut Config) -> Vec<String> {
             Err(error) => errors.push(format!("{id}: {error}")),
         }
     }
+    fill_context_windows(&mut config.providers);
     errors
+}
+
+/// One place that decides a model's context window when its catalog does not
+/// report one. Every provider goes through here, so a new provider or parser
+/// cannot silently leave the context panel blank. Values are the vendors'
+/// documented hosted limits; an unrecognised family stays unknown rather than
+/// invented.
+pub(crate) fn fill_context_windows(providers: &mut [Provider]) {
+    for provider in providers {
+        for model in &mut provider.models {
+            if model.context_window.is_none() {
+                model.context_window = default_context_window(&model.id);
+            }
+        }
+    }
+}
+
+fn default_context_window(id: &str) -> Option<u64> {
+    let id = id.to_ascii_lowercase();
+    let id = id.rsplit('/').next().unwrap_or(&id);
+    if id.starts_with("qwen") {
+        if id.contains("long") {
+            return Some(10_000_000);
+        }
+        if id.starts_with("qwen4")
+            || id.contains("-flash")
+            || id.contains("-plus")
+            || id.contains("-turbo")
+        {
+            return Some(1_000_000);
+        }
+        return Some(262_144);
+    }
+    if id.starts_with("deepseek") {
+        return Some(1_048_576);
+    }
+    if id.starts_with("glm") || id.starts_with("claude") {
+        return Some(200_000);
+    }
+    if id.starts_with("gemini") || id.starts_with("gpt-4.1") {
+        return Some(1_048_576);
+    }
+    if id.starts_with("gpt-5") {
+        return Some(400_000);
+    }
+    if id.starts_with("gpt-4o")
+        || id.starts_with("o1")
+        || id.starts_with("o3")
+        || id.starts_with("o4")
+    {
+        return Some(200_000);
+    }
+    if id.starts_with("llama") || id.starts_with("mistral") || id.starts_with("mixtral") {
+        return Some(128_000);
+    }
+    if id.starts_with("kimi") || id.starts_with("moonshot") {
+        return Some(256_000);
+    }
+    None
 }
 
 pub(crate) async fn fetch_local(base: &str, key: Option<&str>) -> Result<Vec<Model>> {
@@ -153,7 +220,61 @@ async fn fetch(id: String, url: String, key: String) -> Result<Vec<Model>> {
         .send()
         .await
         .map_err(|_| failed())?;
-    parse(&body(response, failed).await?)
+    let bytes = body(response, failed).await?;
+    if id == "qwen-cloud" {
+        return parse_qwen(&bytes);
+    }
+    parse(&bytes)
+}
+
+/// Qwen's plan catalog is a plain OpenAI-style list with no reasoning metadata,
+/// so the thinking families are recognised by name. Efforts stay empty: the
+/// Qwen policy then offers off/low/medium/high and sends `enable_thinking`.
+fn parse_qwen(bytes: &[u8]) -> Result<Vec<Model>> {
+    #[derive(Deserialize)]
+    struct Catalog {
+        data: Vec<Entry>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        id: String,
+    }
+    let catalog: Catalog =
+        serde_json::from_slice(bytes).map_err(|_| "returned an invalid model catalog.")?;
+    if catalog.data.len() > MAX_MODELS {
+        return Err("model catalog exceeds 5000 models.".into());
+    }
+    let mut seen = HashSet::new();
+    let mut models = vec![];
+    for e in catalog.data {
+        if e.id.trim().is_empty() || e.id.len() > 256 || !seen.insert(e.id.clone()) {
+            return Err("returned invalid or duplicate model IDs.".into());
+        }
+        let id = e.id.to_ascii_lowercase();
+        // Only Qwen's own families; the plan also resells other vendors, whose
+        // names share suffixes like "-flash" but think differently.
+        let reasoning = id.starts_with("qwen")
+            && (["qwen3", "qwen4", "qwq", "qvq"]
+                .iter()
+                .any(|family| id.contains(family))
+                || id.contains("-max")
+                || id.contains("-plus")
+                || id.contains("-flash"));
+        models.push(Model {
+            id: e.id,
+            context_window: None,
+            max_request_bytes: None,
+            max_messages: None,
+            max_tokens: 0,
+            reasoning,
+            reasoning_efforts: vec![],
+            images: id.contains("vl") || id.contains("omni"),
+        });
+    }
+    if models.is_empty() {
+        return Err("listed no models for this plan.".into());
+    }
+    Ok(models)
 }
 
 fn client() -> Result<reqwest::Client> {
@@ -459,5 +580,46 @@ mod tests {
         let mut custom = go.clone();
         custom.base_url = "http://127.0.0.1:9/v1/".into();
         assert_eq!(models_url(&custom), "http://127.0.0.1:9/v1/models");
+    }
+    #[test]
+    fn qwen_plan_catalog_lists_every_model_and_marks_thinking_families() {
+        let bytes = serde_json::json!({"data":[
+            {"id":"qwen4-max"},
+            {"id":"qwen3.8-max"},
+            {"id":"qwen-flash"},
+            {"id":"qwen3-vl-plus"},
+            {"id":"qwen-turbo"},
+            {"id":"deepseek-v4.1-flash"},
+        ]})
+        .to_string();
+        let models = parse_qwen(bytes.as_bytes()).unwrap();
+        assert_eq!(models.len(), 6, "the whole plan list, not a curated few");
+        let by_id = |id: &str| models.iter().find(|m| m.id == id).unwrap();
+        assert!(by_id("qwen4-max").reasoning);
+        assert!(by_id("qwen3.8-max").reasoning);
+        assert!(by_id("qwen-flash").reasoning);
+        assert!(by_id("qwen3-vl-plus").reasoning);
+        assert!(by_id("qwen3-vl-plus").images);
+        assert!(!by_id("qwen-turbo").reasoning);
+        assert!(!by_id("deepseek-v4.1-flash").reasoning);
+        assert!(parse_qwen(br#"{"data":[]}"#).is_err());
+    }
+    #[test]
+    fn one_resolver_fills_windows_for_every_provider_without_overriding_catalogs() {
+        let mut providers: Vec<Provider> = serde_json::from_value(serde_json::json!([
+            {"id":"qwen-cloud","baseUrl":"https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1","api":"chat_completions",
+             "models":[{"id":"qwen3.8-flash"},{"id":"qwen3-max"},{"id":"qwen4-max"},{"id":"someone-unknown"}]},
+            {"id":"openrouter","baseUrl":"https://openrouter.ai/api/v1","api":"chat_completions",
+             "models":[{"id":"deepseek/deepseek-v4.1-flash"},{"id":"x/y","contextWindow":12345}]}
+        ]))
+        .unwrap();
+        fill_context_windows(&mut providers);
+        let win = |p: usize, m: usize| providers[p].models[m].context_window;
+        assert_eq!(win(0, 0), Some(1_000_000));
+        assert_eq!(win(0, 1), Some(262_144));
+        assert_eq!(win(0, 2), Some(1_000_000));
+        assert_eq!(win(0, 3), None, "unknown families stay unknown");
+        assert_eq!(win(1, 0), Some(1_048_576));
+        assert_eq!(win(1, 1), Some(12345), "a reported window wins");
     }
 }

@@ -6,65 +6,18 @@ pub use crate::engine::reka::SIGN_IN as REKA_SIGN_IN;
 pub use crate::engine::session::SessionKind;
 pub use crate::engine::RekaSignIn;
 pub use crate::pdf::prepare as prepare_pdf;
+mod changes;
+pub use changes::{git_changes, Changes};
 
-/// Saved project folders and the launch folder, unless it was removed.
-pub fn project_folders(launch_folder: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
-    let launch_entry = project_entry(launch_folder)?;
-    let directory = launch_entry.parent().ok_or("Project registry has no parent")?;
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(vec![launch_folder.to_owned()]);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let mut folders = Vec::new();
-    let mut launch_removed = false;
-    for entry in entries {
-        let path = entry?.path();
-        if path.extension().is_some_and(|extension| extension == "json") {
-            let folder: Option<std::path::PathBuf> = serde_json::from_slice(&std::fs::read(&path)?)?;
-            match folder {
-                Some(folder) if folder.is_absolute() => folders.push(folder),
-                None if path == launch_entry => launch_removed = true,
-                _ => {}
-            }
-        }
-    }
-    if !launch_removed {
-        folders.push(launch_folder.to_owned());
-    }
-    folders.sort();
-    folders.dedup();
-    Ok(folders)
-}
+mod memories;
+pub use memories::{memories, MemoryEntry};
 
-/// Registers a folder by its canonical path and returns that workspace root.
-pub fn add_project_folder(folder: &std::path::Path) -> Result<std::path::PathBuf> {
-    let folder = folder.canonicalize()?;
-    if !folder.is_dir() {
-        return Err("Select a folder.".into());
-    }
-    crate::engine::config::atomic(&project_entry(&folder)?, &serde_json::to_vec(&folder)?)?;
-    Ok(folder)
-}
-
-/// Removes a project from the list while retaining its folder and sessions.
-pub fn remove_project_folder(folder: &std::path::Path) -> Result<()> {
-    // A removal marker also hides the implicit launch folder across restarts.
-    crate::engine::config::atomic(&project_entry(folder)?, b"null")
-}
-
-fn project_entry(folder: &std::path::Path) -> Result<std::path::PathBuf> {
-    use sha2::{Digest, Sha256};
-    let hash: String = Sha256::digest(folder.as_os_str().as_encoded_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    Ok(crate::paths::home()?
-        .join("desktop-projects")
-        .join(format!("{hash}.json")))
-}
+mod projects;
+pub(crate) use projects::memory_scope;
+pub use projects::{
+    create_project, project_list, remove_project_folder, set_project_memory_scope,
+    standalone_workspace, MemoryScope, Project,
+};
 
 /// The agent-browser session the engine's browser tool uses, for the browser pane.
 pub const BROWSER_SESSION: &str = crate::engine::BROWSER_SESSION;
@@ -381,56 +334,408 @@ pub fn sessions(workspace: &Path) -> Result<Vec<SavedSession>> {
     )
 }
 
+/// A compaction that replaced the earlier conversation. The summary is shown in
+/// place of the turns it replaced; the retained tail is not shown at all.
+pub struct ChatCompaction {
+    pub summary: String,
+    pub summarized: usize,
+    /// How many leading entries of `messages` the compaction replaced. They stay
+    /// in the list for callers that show the whole transcript; a UI that restarts
+    /// the chat at the boundary skips them.
+    pub hidden: usize,
+}
+
 /// Recent plain-text messages for a saved chat.
 pub struct ChatPreview {
     pub messages: Vec<ChatPreviewMessage>,
+    pub compaction: Option<ChatCompaction>,
     pub has_older_messages: bool,
     pub model: Option<(String, String)>,
+    pub thinking: String,
+    pub working_directory: std::path::PathBuf,
 }
 
-pub struct ChatPreviewMessage {
-    pub from_user: bool,
-    pub text: String,
+pub enum ChatPreviewMessage {
+    User(String),
+    Assistant(String),
+    /// The model's reasoning for the reply that follows it.
+    Reasoning(String),
+    Tool(ChatPreviewTool),
+}
+
+#[derive(Clone)]
+pub struct ChatPreviewTool {
+    pub name: String,
+    pub failed: bool,
+    pub diff: Option<String>,
+    pub questions: Vec<ChatQuestion>,
+    pub outputs: Vec<PathBuf>,
+    pub activity: Option<ToolActivity>,
+}
+
+/// Bounded display data from a tool call and its recorded result.
+#[derive(Clone)]
+pub struct ToolActivity {
+    pub id: String,
+    pub target: String,
+    pub output: String,
+    pub duration_ms: Option<u64>,
+}
+
+impl ToolActivity {
+    pub fn new(
+        name: &str,
+        id: &str,
+        args: &serde_json::Value,
+        output: &str,
+        duration_ms: Option<u64>,
+    ) -> Self {
+        fn bounded(text: &str, limit: usize) -> String {
+            let mut chars = text.chars();
+            let mut result: String = chars.by_ref().take(limit).collect();
+            if chars.next().is_some() {
+                result.push_str("\n… [preview truncated]");
+            }
+            result
+        }
+        let field = |key: &str| args[key].as_str().filter(|value| !value.trim().is_empty());
+        let target = match name {
+            "bash" => field("command").map(str::to_owned).or_else(|| {
+                let checks = args["checks"].as_object()?;
+                Some(
+                    checks
+                        .iter()
+                        .filter_map(|(name, value)| {
+                            value.as_str().map(|command| format!("# {name}\n{command}"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            }),
+            "glob" | "grep" => match (field("pattern"), field("path")) {
+                (Some(pattern), Some(path)) => Some(format!("{pattern} in {path}")),
+                (pattern, path) => pattern.or(path).map(str::to_owned),
+            },
+            "batch_edit" => args["edits"].as_array().map(|edits| {
+                let paths = edits
+                    .iter()
+                    .filter_map(|edit| edit["path"].as_str())
+                    .collect::<std::collections::BTreeSet<_>>();
+                match paths.len() {
+                    0 => String::new(),
+                    1 => paths.first().unwrap_or(&"").to_string(),
+                    count => format!("{count} files"),
+                }
+            }),
+            _ => field("path").or_else(|| field("action")).map(str::to_owned),
+        }
+        .unwrap_or_default();
+        Self {
+            id: id.to_owned(),
+            target: bounded(
+                &target,
+                if name == "bash" {
+                    3 * 65_536 + 128
+                } else {
+                    4096
+                },
+            ),
+            output: bounded(output, 32768),
+            duration_ms,
+        }
+    }
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatQuestion {
+    pub question: String,
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub option_descriptions: Vec<String>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+impl ChatQuestion {
+    pub(crate) fn is_valid(&self) -> bool {
+        let short = |value: &str, max: usize| !value.trim().is_empty() && value.len() <= max;
+        short(&self.question, 500)
+            && (2..=5).contains(&self.options.len())
+            && self.options.iter().all(|option| short(option, 200))
+            && (self.option_descriptions.is_empty()
+                || (self.option_descriptions.len() == self.options.len()
+                    && self
+                        .option_descriptions
+                        .iter()
+                        .all(|description| description.len() <= 300)))
+    }
+}
+
+impl ChatPreviewTool {
+    pub fn from_result(name: &str, failed: bool, details: &serde_json::Value) -> Self {
+        let questions = if name == "ask_user" && !failed {
+            serde_json::from_value::<Vec<ChatQuestion>>(details["questions"].clone())
+                .unwrap_or_default()
+                .into_iter()
+                .take(4)
+                .filter(ChatQuestion::is_valid)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            name: name.to_owned(),
+            failed,
+            diff: details["diff"]
+                .as_str()
+                .map(|diff| diff.chars().take(8192).collect()),
+            questions,
+            activity: None,
+            outputs: details["editedPaths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|path| path.as_str())
+                .filter(|path| !path.is_empty())
+                .take(100)
+                .map(PathBuf::from)
+                .collect(),
+        }
+    }
 }
 
 /// Loads a read-only preview without creating or resuming an engine.
+/// Where the visible chat restarts after a compaction, and the summary block to
+/// draw in place of the turns it replaced. Without a compaction nothing is
+/// hidden and there is no block.
+pub(crate) fn compaction_view(
+    session: &crate::engine::session::Session,
+) -> (usize, Option<ChatCompaction>) {
+    use crate::engine::session::{Block, Message};
+    let Some(compacted) = &session.compacted else {
+        return (0, None);
+    };
+    let boundary = compacted.boundary.min(session.messages.len());
+    let summary = session.messages.first().and_then(|message| match message {
+        Message::User { content } => content.iter().find_map(|block| match block {
+            Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        }),
+        _ => None,
+    });
+    let Some(summary) = summary else {
+        return (boundary, None);
+    };
+    (
+        boundary,
+        Some(ChatCompaction {
+            summary: {
+                let body = summary
+                    .strip_prefix("Previous conversation summary:\n")
+                    .unwrap_or(summary);
+                let body = body
+                    .strip_prefix("Conversation summary for continuation.")
+                    .unwrap_or(body);
+                body.trim_start().to_owned()
+            },
+            summarized: compacted.summarized,
+            hidden: 0,
+        }),
+    )
+}
+
+/// One page of a saved chat, oldest-first within the page.
+pub struct ChatOlderPage {
+    pub messages: Vec<ChatPreviewMessage>,
+    pub has_older: bool,
+}
+
+/// Slice bounds for a page: `skip` newest entries already shown, `limit` per page.
+fn page_bounds(total: usize, skip: usize, limit: usize) -> (usize, usize, bool) {
+    let to = total.saturating_sub(skip);
+    let from = to.saturating_sub(limit);
+    (from, to, from > 0)
+}
+
+fn tool_args_for(
+    messages: &[crate::engine::session::Message],
+) -> std::collections::HashMap<&str, &serde_json::Value> {
+    use crate::engine::session::{Block, Message};
+    messages
+        .iter()
+        .rev()
+        .take(200)
+        .filter_map(|message| match message {
+            Message::Assistant { content, .. } => Some(content),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|block| match block {
+            Block::ToolCall { id, arguments, .. } => Some((id.as_str(), arguments)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn preview_entries(
+    messages: &[crate::engine::session::Message],
+    tool_args: &std::collections::HashMap<&str, &serde_json::Value>,
+    working: &Path,
+) -> Vec<ChatPreviewMessage> {
+    use crate::engine::session::{Block, Message};
+    const TEXT_LIMIT: usize = 8192;
+    let mut groups: Vec<Vec<ChatPreviewMessage>> = messages
+        .iter()
+        .rev()
+        .map(|message| {
+            let (content, render) = match message {
+                Message::User { content } => (content, ChatPreviewMessage::User as fn(String) -> _),
+                Message::Assistant { content, .. } => {
+                    (content, ChatPreviewMessage::Assistant as fn(String) -> _)
+                }
+                Message::ToolResult {
+                    tool_call_id,
+                    tool_name,
+                    is_error,
+                    details,
+                    content,
+                } => {
+                    let mut tool = ChatPreviewTool::from_result(tool_name, *is_error, details);
+                    let args = tool_args
+                        .get(tool_call_id.as_str())
+                        .copied()
+                        .unwrap_or(&serde_json::Value::Null);
+                    let output = content
+                        .iter()
+                        .find_map(|block| match block {
+                            Block::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    tool.activity = Some(ToolActivity::new(
+                        tool_name,
+                        tool_call_id,
+                        args,
+                        output,
+                        details["durationMs"].as_u64(),
+                    ));
+                    if !tool.failed
+                        && tool.outputs.is_empty()
+                        && matches!(tool_name.as_str(), "write" | "edit")
+                    {
+                        if let Some(path) = args["path"].as_str() {
+                            tool.outputs.push(working.join(path));
+                        }
+                    }
+                    return vec![ChatPreviewMessage::Tool(tool)];
+                }
+            };
+            let mut chars = content
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+                    _ => None,
+                })
+                .flat_map(|text| text.chars().chain(['\n']));
+            let mut text: String = chars.by_ref().take(TEXT_LIMIT).collect();
+            if chars.next().is_some() {
+                text.push('…');
+            } else {
+                text.pop();
+            }
+            if content
+                .iter()
+                .any(|block| matches!(block, Block::Image { .. }))
+                && matches!(message, Message::User { .. })
+            {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str("Image attached");
+            }
+            let reasoning: String = content
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Thinking { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut entries = Vec::new();
+            let has_content = !text.is_empty()
+                || content
+                    .iter()
+                    .any(|block| matches!(block, Block::ToolCall { .. }));
+            if has_content && !reasoning.trim().is_empty() {
+                entries.push(ChatPreviewMessage::Reasoning(reasoning));
+            }
+            if !text.is_empty() {
+                entries.push(render(text));
+            }
+            entries
+        })
+        .collect();
+    // Reverse per message, not across the flattened list: a message's reasoning
+    // must stay ahead of its reply, and flattening first would flip that pair.
+    groups.reverse();
+    groups.into_iter().flatten().collect()
+}
+
 pub fn chat_preview(workspace: &Path, path: &Path) -> Result<ChatPreview> {
-    use crate::engine::session::{Block, Message, Session};
+    use crate::engine::session::Session;
     let session = Session::read_saved(path, workspace)?;
     if session.kind != SessionKind::Chat {
         return Err("Only saved chats can be opened here".into());
     }
-
     const MESSAGE_LIMIT: usize = 40;
-    const TEXT_LIMIT: usize = 8192;
-    let mut messages = session.messages.iter().rev().filter_map(|message| {
-        let (from_user, content) = match message {
-            Message::User { content } => (true, content),
-            Message::Assistant { content, .. } => (false, content),
-            Message::ToolResult { .. } => return None,
-        };
-        let mut chars = content
-            .iter()
-            .filter_map(|block| match block {
-                Block::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
-                _ => None,
-            })
-            .flat_map(|text| text.chars().chain(['\n']));
-        let mut text: String = chars.by_ref().take(TEXT_LIMIT).collect();
-        if chars.next().is_some() {
-            text.push('…');
-        } else {
-            text.pop();
-        }
-        (!text.is_empty()).then_some(ChatPreviewMessage { from_user, text })
-    });
-    let mut recent: Vec<_> = messages.by_ref().take(MESSAGE_LIMIT).collect();
-    let has_older_messages = messages.next().is_some();
-    recent.reverse();
+    let (boundary, compaction) = compaction_view(&session);
+    let visible = &session.messages[boundary.min(session.messages.len())..];
+    let mut all = preview_entries(
+        visible,
+        &tool_args_for(&session.messages),
+        session.working_dir(),
+    );
+    let (from, _to, has_older_messages) = page_bounds(all.len(), 0, MESSAGE_LIMIT);
     Ok(ChatPreview {
-        messages: recent,
+        messages: all.split_off(from),
+        compaction,
         has_older_messages,
+        working_directory: session.working_dir().to_owned(),
+        thinking: if session.thinking == "off"
+            && session
+                .model
+                .as_ref()
+                .is_some_and(|(provider, _)| provider == "rooxcode")
+        {
+            "default".into()
+        } else {
+            session.thinking
+        },
         model: session.model,
+    })
+}
+
+/// The page of entries older than the `skip` newest ones already shown.
+pub fn chat_preview_older(
+    workspace: &Path,
+    path: &Path,
+    skip: usize,
+    limit: usize,
+) -> Result<ChatOlderPage> {
+    use crate::engine::session::Session;
+    let session = Session::read_saved(path, workspace)?;
+    if session.kind != SessionKind::Chat {
+        return Err("Only saved chats can be opened here".into());
+    }
+    let boundary = compaction_view(&session).0.min(session.messages.len());
+    let visible = &session.messages[boundary..];
+    let total = visible.len();
+    let (from, to, has_older) = page_bounds(total, skip, limit);
+    let args = tool_args_for(&session.messages[..boundary + to]);
+    Ok(ChatOlderPage {
+        messages: preview_entries(&visible[from..to], &args, session.working_dir()),
+        has_older,
     })
 }
 
@@ -654,5 +959,20 @@ mod style_tests {
         );
         assert!(super::style(path, "---\nname: other\n---\n").is_none());
         assert!(super::style(path, "no frontmatter").is_none());
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::page_bounds;
+
+    #[test]
+    fn pages_walk_backwards_without_gaps_or_overlap() {
+        assert_eq!(page_bounds(100, 0, 40), (60, 100, true));
+        assert_eq!(page_bounds(100, 40, 40), (20, 60, true));
+        assert_eq!(page_bounds(100, 80, 40), (0, 20, false));
+        assert_eq!(page_bounds(10, 0, 40), (0, 10, false));
+        assert_eq!(page_bounds(0, 0, 40), (0, 0, false));
+        assert_eq!(page_bounds(10, 50, 40), (0, 0, false));
     }
 }

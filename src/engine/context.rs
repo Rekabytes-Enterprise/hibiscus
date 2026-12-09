@@ -255,10 +255,30 @@ pub(super) async fn summarize(
         } else {
             "off"
         };
+        // The summary is an artifact, not a reply: its text must not stream into
+        // the transcript, or it shows as ordinary assistant prose beside the
+        // compaction panel. Forward everything except message text events.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(64);
+        let sink = out.clone();
+        let forward = tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                if matches!(
+                    event["type"].as_str(),
+                    Some("message_update" | "message_start" | "message_end")
+                ) {
+                    continue;
+                }
+                if sink.send(event).await.is_err() {
+                    break;
+                }
+            }
+        });
         let reply = tokio::select! {
-            result = provider::request(p, m, &chunk, instructions, thinking, None, out) => result?,
+            result = provider::request(p, m, &chunk, instructions, thinking, None, &tx) => result?,
             _ = cancel.changed() => return Err("Cancelled compact; history unchanged".into()),
         };
+        drop(tx);
+        let _ = forward.await;
         summary = summary_text(&reply.message, rooxcode)?;
         input = input.zip(reply.input).map(|(a, b)| a.saturating_add(b));
         output = output.zip(reply.output).map(|(a, b)| a.saturating_add(b));
@@ -327,6 +347,7 @@ mod tests {
             usage: json!({}),
             context: None,
             name: None,
+            compacted: None,
         };
         assert!(!pressure(p, m, &session, "system", None).unwrap());
         assert!(pressure(p, m, &session, &"x".repeat(8 * 1024 * 1024), None).unwrap());
