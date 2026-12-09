@@ -191,6 +191,8 @@ pub(super) enum Control {
 
 pub(super) enum Update {
     Accepted,
+    /// The session file this run writes to, reported once per run.
+    Session(PathBuf),
     QueueReply(Result<(), String>),
     Queue(Vec<QueuedPrompt>),
     Notice(String),
@@ -293,6 +295,21 @@ pub(super) fn run(
     if cancelled.load(Ordering::Relaxed) {
         return Err("Stopped.".into());
     }
+    // Report the session file before the prompt so the workspace knows where
+    // the run writes from the start. A new session has no file until the
+    // engine saves the first message, so this can still be None here.
+    let mut session_sent = false;
+    if let Ok(state) = request(
+        &mut engine,
+        json!({"type":"get_state"}),
+        Duration::from_secs(5),
+    ) {
+        if let Some(path) = session_file(&state) {
+            send_update(updates, Update::Session(path))?;
+            session_sent = true;
+        }
+    }
+    let mut session_request = None;
     let prompt_id = engine.send(command).map_err(|error| error.to_string())?;
 
     let mut aborted = false;
@@ -352,6 +369,16 @@ pub(super) fn run(
                             return Err(response_error(&event));
                         }
                         send_update(updates, Update::Accepted)?;
+                        if !session_sent {
+                            // Ask again without blocking the event loop: the
+                            // engine may save the new session just after it
+                            // accepts the prompt.
+                            session_request = Some(
+                                engine
+                                    .send(json!({"type":"get_state"}))
+                                    .map_err(|error| error.to_string())?,
+                            );
+                        }
                         if compact {
                             notice = Some("Conversation compacted.".into());
                             break;
@@ -368,6 +395,14 @@ pub(super) fn run(
                         )?;
                     } else if steer_requests.remove(id) && !success {
                         send_update(updates, Update::Notice(response_error(&event)))?;
+                    } else if session_request.as_deref() == Some(id) {
+                        session_request = None;
+                        if success {
+                            if let Some(path) = session_file(&event["data"]) {
+                                send_update(updates, Update::Session(path))?;
+                                session_sent = true;
+                            }
+                        }
                     }
                 }
                 Some("queue_update") => {
@@ -395,6 +430,16 @@ pub(super) fn run(
                         send_update(updates, Update::User(message_text(&event["message"])))?;
                     }
                     saw_initial_user = true;
+                    if !session_sent && session_request.is_none() {
+                        // The engine saves the user message before this event,
+                        // so the file exists now even if the post-acceptance
+                        // lookup raced the first save.
+                        session_request = Some(
+                            engine
+                                .send(json!({"type":"get_state"}))
+                                .map_err(|error| error.to_string())?,
+                        );
+                    }
                 }
                 Some("message_end") if event["message"]["role"] == "assistant" => {
                     publish(updates, &mut pending)?;
@@ -502,7 +547,7 @@ pub(super) fn run(
             if event["success"] == false {
                 return Err(response_error(&event));
             }
-            break event["data"]["sessionFile"].as_str().map(PathBuf::from);
+            break session_file(&event["data"]);
         }
     };
 
@@ -555,6 +600,12 @@ fn response_error(event: &Value) -> String {
         .into()
 }
 
+/// The session file from a `get_state` payload. The engine reports null until
+/// the session has been saved once, so a brand-new chat has no path yet.
+fn session_file(state: &Value) -> Option<PathBuf> {
+    state["sessionFile"].as_str().map(PathBuf::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,6 +618,16 @@ mod tests {
             {"type":"toolCall","id":"t","name":"bash","arguments":{}},
         ]});
         assert_eq!(message_text(&message), "the reply");
+    }
+
+    #[test]
+    fn session_file_is_read_from_get_state() {
+        assert_eq!(
+            session_file(&json!({"sessionFile":"/a/b.jsonl"})),
+            Some(PathBuf::from("/a/b.jsonl"))
+        );
+        assert_eq!(session_file(&json!({"sessionFile":null})), None);
+        assert_eq!(session_file(&json!({})), None);
     }
 
     fn model(provider: &str, id: &str) -> Model {

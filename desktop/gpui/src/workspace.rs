@@ -132,6 +132,10 @@ struct ActiveChat {
     controls: SyncSender<chat_run::Control>,
     queued: Vec<chat_run::QueuedPrompt>,
     clear_draft_on_accept: bool,
+    /// Where this run writes. Step 1C parks background runs under this path;
+    /// nothing reads it yet.
+    #[allow(dead_code)]
+    session: Option<PathBuf>,
 }
 
 struct SelectedChat {
@@ -779,6 +783,7 @@ impl Workspace {
         }
         let folder = self.folder.clone();
         let selected = self.selected.as_ref().map(|chat| chat.path.clone());
+        let session = selected.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let transcript_prompt = prompt.text.clone();
@@ -811,6 +816,7 @@ impl Workspace {
             controls,
             queued: Vec::new(),
             clear_draft_on_accept,
+            session,
         });
         self.begin_activity(cx);
         self.composer
@@ -849,6 +855,7 @@ impl Workspace {
                             chat_run::Update::QueueReply(reply) => workspace
                                 .composer
                                 .update(cx, |composer, cx| composer.queue_reply(reply, window, cx)),
+                            chat_run::Update::Session(path) => active.session = Some(path),
                             chat_run::Update::Queue(items) => active.queued = items,
                             chat_run::Update::Notice(text) => workspace
                                 .composer
