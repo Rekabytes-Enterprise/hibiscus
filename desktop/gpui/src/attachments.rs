@@ -57,6 +57,24 @@ impl Attachment {
     }
 }
 
+/// Save a pasted clipboard image that has no file behind it, so it attaches
+/// like any other file. Only the formats `from_path` accepts are written.
+pub(super) fn from_clipboard_image(image: &gpui::Image) -> Result<Attachment, String> {
+    let extension = match image.format {
+        gpui::ImageFormat::Png => "png",
+        gpui::ImageFormat::Jpeg => "jpg",
+        gpui::ImageFormat::Webp => "webp",
+        gpui::ImageFormat::Gif => "gif",
+        _ => return Err("Choose a PDF, PNG, JPEG, WebP, or GIF file.".into()),
+    };
+    // shortcut: pasted images stay in the temp folder until the OS clears it; delete them after sending if they pile up.
+    let folder = std::env::temp_dir().join("hibiscus-paste");
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    let path = folder.join(format!("pasted-{}.{extension}", image.id));
+    std::fs::write(&path, &image.bytes).map_err(|error| error.to_string())?;
+    Attachment::from_path(path)
+}
+
 pub(super) fn prepare(
     message: &str,
     attachments: &[Attachment],
@@ -148,5 +166,46 @@ fn matches_image(mime_type: &str, bytes: &[u8]) -> bool {
         "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
         "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{from_clipboard_image, Kind};
+
+    /// A real 1×1 PNG, small enough to inline.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc,
+        0xcf, 0xc0, 0x50, 0x0f, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xa9, 0x8c, 0x21, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn pasted_png_becomes_an_attachment() {
+        let image = gpui::Image {
+            format: gpui::ImageFormat::Png,
+            bytes: PNG.to_vec(),
+            id: 1,
+        };
+        let attachment = from_clipboard_image(&image).expect("a pasted PNG attaches");
+        assert!(attachment.path.is_file(), "the paste was written to disk");
+        assert_eq!(attachment.path.extension().unwrap(), "png");
+        assert!(attachment.kind == Kind::Image("image/png"));
+    }
+
+    #[test]
+    fn pasted_svg_is_not_attached() {
+        let image = gpui::Image {
+            format: gpui::ImageFormat::Svg,
+            bytes: b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec(),
+            id: 2,
+        };
+        assert!(from_clipboard_image(&image).is_err());
+        let path = std::env::temp_dir()
+            .join("hibiscus-paste")
+            .join("pasted-2.svg");
+        assert!(!path.exists(), "an unsupported paste writes no file");
     }
 }

@@ -1,10 +1,10 @@
 use super::{
-    attachments::Attachment,
+    attachments::{self, Attachment},
     chat_run::{ContextUsage, Model, ModelCatalog},
 };
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, App, Context, Entity, EventEmitter, IntoElement,
-    SharedString, Subscription, Task, Window,
+    div, prelude::*, px, rgb, AnyElement, App, ClipboardEntry, ClipboardItem, Context, Entity,
+    EventEmitter, IntoElement, SharedString, Subscription, Task, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -12,6 +12,7 @@ use gpui_component::{
     tooltip::Tooltip,
     Disableable as _, Sizable as _,
 };
+use std::path::PathBuf;
 
 mod picker;
 use picker::PickerPage;
@@ -315,21 +316,7 @@ impl Composer {
                 match result {
                     Ok(Ok(Some(files))) => {
                         this.notice = None;
-                        for file in files {
-                            match Attachment::from_path(file) {
-                                Ok(item)
-                                    if this.attachments.iter().any(|old| old.path == item.path) => {
-                                }
-                                Ok(item) if item.can_add(&this.attachments) => {
-                                    this.attachments.push(item)
-                                }
-                                Ok(_) => {
-                                    this.notice =
-                                        Some("Attach up to four PDFs and four images.".into())
-                                }
-                                Err(error) => this.notice = Some(error),
-                            }
-                        }
+                        this.add_attachments(files, cx);
                     }
                     Ok(Ok(None)) => {}
                     Ok(Err(error)) => {
@@ -343,6 +330,59 @@ impl Composer {
             });
         }));
         cx.notify();
+    }
+
+    /// The attachment checks shared by the file picker and paste: skip paths
+    /// already attached, respect the four-per-kind limit, and surface the
+    /// limit or format notice. Returns whether any path was a supported PDF
+    /// or image.
+    fn add_attachments(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> bool {
+        let mut supported = false;
+        for file in paths {
+            match Attachment::from_path(file) {
+                Ok(item) if self.attachments.iter().any(|old| old.path == item.path) => {
+                    supported = true;
+                }
+                Ok(item) if item.can_add(&self.attachments) => {
+                    supported = true;
+                    self.attachments.push(item);
+                }
+                Ok(_) => {
+                    supported = true;
+                    self.notice = Some("Attach up to four PDFs and four images.".into());
+                }
+                Err(error) => self.notice = Some(error),
+            }
+        }
+        cx.notify();
+        supported
+    }
+
+    /// Attach pasted files and clipboard images; anything else falls through
+    /// to the ordinary text paste. Like the `+` button, paste attaches nothing
+    /// while a run is going.
+    fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        if self.running {
+            return false;
+        }
+        let mut paths = Vec::new();
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(files) => paths.extend(files.0.iter().cloned()),
+                ClipboardEntry::Image(image) => match attachments::from_clipboard_image(image) {
+                    Ok(attachment) => paths.push(attachment.path),
+                    Err(error) => self.notice = Some(error),
+                },
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        if paths.is_empty() {
+            // An unsupported image still earns its error notice.
+            cx.notify();
+            return false;
+        }
+        self.notice = None;
+        self.add_attachments(paths, cx)
     }
 
     pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -768,7 +808,16 @@ impl Render for Composer {
                             Textarea::new(&self.draft)
                                 .w_full()
                                 .appearance(false)
-                                .disabled(self.running && (!self.queue_ready || self.queue_pending)),
+                                .disabled(self.running && (!self.queue_ready || self.queue_pending))
+                                .on_paste({
+                                    let composer = cx.entity().downgrade();
+                                    move |item, _window, cx| {
+                                        let Some(composer) = composer.upgrade() else {
+                                            return false;
+                                        };
+                                        composer.update(cx, |this, cx| this.paste(item, cx))
+                                    }
+                                }),
                         )
                         .child(
                             div()
@@ -955,6 +1004,44 @@ mod tests {
             "Enter must send when no command is offered"
         );
         assert_eq!(draft(cx, &composer), "\thello");
+    }
+
+    /// A real 1×1 PNG, small enough to inline.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc,
+        0xcf, 0xc0, 0x50, 0x0f, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xa9, 0x8c, 0x21, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    #[gpui::test]
+    fn paste_attaches_images_and_still_inserts_text(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_keys(cx);
+        });
+        let (composer, cx) = cx.add_window_view(Composer::new);
+
+        // A copied image becomes an attachment; the draft stays untouched.
+        set_draft(cx, &composer, "hello");
+        let image = gpui::Image {
+            format: gpui::ImageFormat::Png,
+            bytes: PNG.to_vec(),
+            id: 3,
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
+        cx.dispatch_action(gpui_component::input::Paste);
+        assert_eq!(cx.update(|_, cx| composer.read(cx).attachments.len()), 1);
+        assert_eq!(draft(cx, &composer), "hello");
+
+        // A plain string still pastes as text, with no attachment.
+        cx.update(|_, cx| composer.update(cx, |c, _| c.attachments.clear()));
+        set_draft(cx, &composer, "");
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasted text".into()));
+        cx.dispatch_action(gpui_component::input::Paste);
+        assert_eq!(draft(cx, &composer), "pasted text");
+        assert_eq!(cx.update(|_, cx| composer.read(cx).attachments.len()), 0);
     }
 
     #[test]
