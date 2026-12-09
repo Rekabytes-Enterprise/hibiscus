@@ -3,15 +3,16 @@ use super::{
     chat_run::{ContextUsage, Model, ModelCatalog},
 };
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, App, ClipboardEntry, ClipboardItem, Context, Entity,
+    div, img, prelude::*, px, rgb, AnyElement, App, ClipboardEntry, ClipboardItem, Context, Entity,
     EventEmitter, IntoElement, SharedString, Subscription, Task, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     input::{Enter, InputEvent, InputState, Textarea, TextareaState},
     tooltip::Tooltip,
-    Disableable as _, Sizable as _,
+    Disableable as _, Icon, Sizable as _,
 };
+use gpui_kit::assets::IconName;
 use std::path::PathBuf;
 
 mod picker;
@@ -726,6 +727,181 @@ impl Composer {
     }
 }
 
+impl Composer {
+    /// Attachments the way the Svelte composer shows them: images as 56 px
+    /// thumbnails in one wrapping row, then PDFs as file chips in another.
+    /// Indices stay indices into `self.attachments`, so each remove button
+    /// keeps working whichever row it sits in.
+    fn attachment_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        let images: Vec<_> = self
+            .attachments
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !item.is_pdf())
+            .collect();
+        if !images.is_empty() {
+            rows.push(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .px_1()
+                    .pb_1()
+                    .children(images.into_iter().map(|(index, item)| {
+                        let name = item.name.clone();
+                        div()
+                            .id(("attachment-image", index))
+                            .debug_selector(move || format!("attachment-image-{index}"))
+                            .relative()
+                            .flex_none()
+                            .size(px(56.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(0x515151))
+                            .child(
+                                img(item.path.clone())
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(gpui::ObjectFit::Cover)
+                                    .rounded(px(7.)),
+                            )
+                            .tooltip(move |_, cx| cx.new(|_| Tooltip::new(name.clone())).into())
+                            .when(!self.running, |thumb| {
+                                thumb.child(
+                                    div()
+                                        .id(("remove-attachment", index))
+                                        .debug_selector(move || {
+                                            format!("remove-attachment-image-{index}")
+                                        })
+                                        .absolute()
+                                        .top(px(-6.))
+                                        .right(px(-6.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(20.))
+                                        .rounded_full()
+                                        .bg(rgb(0x292929))
+                                        .border_1()
+                                        .border_color(rgb(0x515151))
+                                        .cursor_pointer()
+                                        .focusable()
+                                        .tab_index(0)
+                                        .hover(|style| style.bg(rgb(0x3b3b3b)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.attachments.remove(index);
+                                            cx.notify();
+                                        }))
+                                        .on_key_down(cx.listener(
+                                            move |this, event: &gpui::KeyDownEvent, _, cx| {
+                                                if !event.is_held
+                                                    && matches!(
+                                                        event.keystroke.key.as_str(),
+                                                        "enter" | "space"
+                                                    )
+                                                {
+                                                    this.attachments.remove(index);
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .tooltip(|_, cx| cx.new(|_| Tooltip::new("Remove")).into())
+                                        .child(Icon::new(IconName::X).size(px(12.))),
+                                )
+                            })
+                            .into_any_element()
+                    }))
+                    .into_any_element(),
+            );
+        }
+        let pdfs: Vec<_> = self
+            .attachments
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.is_pdf())
+            .collect();
+        if !pdfs.is_empty() {
+            rows.push(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .px_1()
+                    .pb_1()
+                    .children(pdfs.into_iter().map(|(index, item)| {
+                        let name = item.name.clone();
+                        div()
+                            .id(("attachment-pdf", index))
+                            .debug_selector(move || format!("attachment-pdf-{index}"))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .max_w(px(220.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(0x515151))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .text_size(px(12.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .child(Icon::new(IconName::FileText).size(px(15.))),
+                            )
+                            .child(
+                                div()
+                                    .id(("attachment-name", index))
+                                    .min_w_0()
+                                    .truncate()
+                                    .debug_selector(move || format!("attachment-name-{index}"))
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| Tooltip::new(name.clone())).into()
+                                    })
+                                    .child(item.name.clone()),
+                            )
+                            .when(!self.running, |chip| {
+                                chip.child(
+                                    div()
+                                        .id(("remove-attachment", index))
+                                        .debug_selector(move || {
+                                            format!("remove-attachment-pdf-{index}")
+                                        })
+                                        .flex_none()
+                                        .cursor_pointer()
+                                        .focusable()
+                                        .tab_index(0)
+                                        .hover(|style| style.text_color(rgb(0xffffff)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.attachments.remove(index);
+                                            cx.notify();
+                                        }))
+                                        .on_key_down(cx.listener(
+                                            move |this, event: &gpui::KeyDownEvent, _, cx| {
+                                                if !event.is_held
+                                                    && matches!(
+                                                        event.keystroke.key.as_str(),
+                                                        "enter" | "space"
+                                                    )
+                                                {
+                                                    this.attachments.remove(index);
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .tooltip(|_, cx| cx.new(|_| Tooltip::new("Remove")).into())
+                                        .child(Icon::new(IconName::X).size(px(13.))),
+                                )
+                            })
+                            .into_any_element()
+                    }))
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+}
+
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_text = !self.draft.read(cx).value().trim().is_empty();
@@ -779,31 +955,7 @@ impl Render for Composer {
                         .px_3()
                         .pt_2()
                         .pb_2()
-                        .children((!self.attachments.is_empty()).then(|| {
-                            div().flex().flex_wrap().gap_2().px_1().pb_1()
-                                .children(self.attachments.iter().enumerate().map(|(index, item)| {
-                                    div().flex().items_center().gap_2().max_w(px(220.)).rounded_md()
-                                        .bg(rgb(0x3b3b3b)).px_2().py_1().text_xs()
-                                        .child(div().min_w_0().truncate().child(item.name.clone()))
-                                        .when(!self.running, |chip| chip.child(
-                                            div().id(("remove-attachment", index)).flex_none()
-                                                .cursor_pointer().focusable().tab_index(0)
-                                                .hover(|style| style.text_color(rgb(0xffffff)))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.attachments.remove(index);
-                                                    cx.notify();
-                                                }))
-                                                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                                    if !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                                        this.attachments.remove(index);
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .tooltip(|_, cx| cx.new(|_| Tooltip::new("Remove attachment")).into())
-                                                .child("×")
-                                        ))
-                                }))
-                        }))
+                        .children(self.attachment_rows(cx))
                         .child(
                             Textarea::new(&self.draft)
                                 .w_full()
@@ -910,6 +1062,7 @@ impl Render for Composer {
 mod tests {
     use super::{bind_keys, notice_text, suggestions, Composer};
     use gpui::{point, prelude::*, px, size, Keystroke, TestAppContext, VisualTestContext};
+    use std::path::PathBuf;
 
     #[test]
     fn commands_are_offered_for_any_prefix_after_the_slash() {
@@ -1042,6 +1195,84 @@ mod tests {
         cx.dispatch_action(gpui_component::input::Paste);
         assert_eq!(draft(cx, &composer), "pasted text");
         assert_eq!(cx.update(|_, cx| composer.read(cx).attachments.len()), 0);
+    }
+
+    /// Writes a real PNG and a minimal PDF for the attachment render tests.
+    fn attachment_files(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("hibiscus-attachment-test-{tag}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("shot.png");
+        std::fs::write(&image, PNG).unwrap();
+        let pdf = dir.join("report-q3.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
+        (image, pdf)
+    }
+
+    /// Attaches one image (index 0) and one PDF (index 1), then draws.
+    fn attach_files(
+        cx: &mut VisualTestContext,
+        composer: &gpui::Entity<Composer>,
+        files: (PathBuf, PathBuf),
+    ) {
+        cx.update(|_, cx| {
+            composer.update(cx, |c, _| {
+                c.attachments = vec![
+                    crate::attachments::Attachment::from_path(files.0).unwrap(),
+                    crate::attachments::Attachment::from_path(files.1).unwrap(),
+                ];
+            })
+        });
+        draw_composer(cx, composer);
+    }
+
+    #[gpui::test]
+    fn attachments_render_as_thumbnails_and_pdf_chips(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (composer, cx) = cx.add_window_view(Composer::new);
+        attach_files(cx, &composer, attachment_files("render"));
+
+        let thumb = cx
+            .debug_bounds("attachment-image-0")
+            .expect("the image renders as a thumbnail");
+        assert_eq!(thumb.size.width, px(56.));
+        assert_eq!(thumb.size.height, px(56.));
+        assert!(
+            cx.debug_bounds("attachment-name-0").is_none(),
+            "the thumbnail shows no file name"
+        );
+        assert!(
+            cx.debug_bounds("attachment-pdf-1").is_some(),
+            "the PDF renders as a chip"
+        );
+        assert!(
+            cx.debug_bounds("attachment-name-1").is_some(),
+            "the PDF chip shows its name"
+        );
+    }
+
+    #[gpui::test]
+    fn removing_one_attachment_keeps_the_other(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (composer, cx) = cx.add_window_view(Composer::new);
+        let files = attachment_files("remove");
+
+        // Removing the image leaves the PDF.
+        attach_files(cx, &composer, files.clone());
+        let button = cx.debug_bounds("remove-attachment-image-0").unwrap();
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        draw_composer(cx, &composer);
+        assert_eq!(cx.update(|_, cx| composer.read(cx).attachments.len()), 1);
+        assert!(cx.update(|_, cx| composer.read(cx).attachments[0].is_pdf()));
+        assert!(cx.debug_bounds("attachment-pdf-0").is_some());
+
+        // Removing the PDF leaves the image.
+        attach_files(cx, &composer, files);
+        let button = cx.debug_bounds("remove-attachment-pdf-1").unwrap();
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        draw_composer(cx, &composer);
+        assert_eq!(cx.update(|_, cx| composer.read(cx).attachments.len()), 1);
+        assert!(!cx.update(|_, cx| composer.read(cx).attachments[0].is_pdf()));
+        assert!(cx.debug_bounds("attachment-image-0").is_some());
     }
 
     #[test]

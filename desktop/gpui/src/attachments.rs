@@ -55,6 +55,10 @@ impl Attachment {
             .count()
             < 4
     }
+
+    pub fn is_pdf(&self) -> bool {
+        self.kind == Kind::Pdf
+    }
 }
 
 /// Save a pasted clipboard image that has no file behind it, so it attaches
