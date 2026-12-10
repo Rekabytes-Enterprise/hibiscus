@@ -93,7 +93,7 @@ impl Workspace {
         cx: &mut Context<HibiWindow>,
     ) {
         let is_selected = self.selected.as_ref().is_some_and(|chat| chat.path == path);
-        if self.choosing_project || (is_selected && self.active.is_some()) {
+        if self.choosing_project || (is_selected && self.runs.shown.is_some()) {
             return;
         }
         self.choosing_project = true;

@@ -87,7 +87,7 @@ impl Workspace {
     }
 
     fn open_project(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<HibiWindow>) {
-        if self.active.is_some() || self.choosing_project {
+        if self.runs.shown.is_some() || self.choosing_project {
             return;
         }
         self.project_page = Some(ProjectPage::List);
@@ -116,7 +116,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<HibiWindow>,
     ) {
-        if self.active.is_some() || self.choosing_project {
+        if self.runs.shown.is_some() || self.choosing_project {
             return;
         }
         self.choosing_project = true;
@@ -180,7 +180,7 @@ impl Workspace {
     }
 
     fn set_memory_mode(&mut self, mode: MemoryScope, cx: &mut Context<HibiWindow>) {
-        if self.active.is_some() || self.choosing_project {
+        if self.runs.shown.is_some() || self.choosing_project {
             return;
         }
         let folder = self.folder.clone();
@@ -241,7 +241,7 @@ impl Workspace {
                     .child(
                         sidebar_action("standalone-chats", "Chats", "sidebar/chat.svg")
                             .selected(active && self.project_page.is_none() && !self.settings_open)
-                            .disabled(self.active.is_some() || self.choosing_project)
+                            .disabled(self.runs.shown.is_some() || self.choosing_project)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.workspace.show_standalone(false, window, cx)
                             })),
@@ -276,7 +276,7 @@ impl Workspace {
                         .selected(
                             active && matches!(self.project_page, Some(ProjectPage::Sessions)),
                         )
-                        .disabled(self.active.is_some() || self.choosing_project)
+                        .disabled(self.runs.shown.is_some() || self.choosing_project)
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.workspace.open_project(target.clone(), window, cx);
@@ -291,7 +291,7 @@ impl Workspace {
                             .pl_7()
                             .justify_start()
                             .child(div().w_full().text_left().child("View all sessions"))
-                            .disabled(self.active.is_some() || self.choosing_project)
+                            .disabled(self.runs.shown.is_some() || self.choosing_project)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.workspace.settings_open = false;
                                 this.workspace.project_page = Some(ProjectPage::Sessions);
@@ -558,7 +558,7 @@ impl Workspace {
                                     .ghost()
                                     .label("Remove")
                                     .tooltip("Remove from Hibi. Keep the folder and its chats.")
-                                    .disabled(self.choosing_project || self.active.is_some())
+                                    .disabled(self.choosing_project || self.runs.shown.is_some())
                                     .on_click(cx.listener({
                                         let folder = project.folder.clone();
                                         move |this, _, window, cx| {
@@ -685,8 +685,13 @@ impl Workspace {
                                     .flex_1()
                                     .min_w_0()
                                     .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.workspace.open(path.clone(), title.clone(), cx);
+                                        move |this, _, window, cx| {
+                                            this.workspace.open(
+                                                path.clone(),
+                                                title.clone(),
+                                                window,
+                                                cx,
+                                            );
                                         },
                                     )),
                                 )

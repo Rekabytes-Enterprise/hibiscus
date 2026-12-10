@@ -139,7 +139,7 @@ impl Workspace {
         &self,
         cx: &mut Context<HibiWindow>,
     ) -> Option<impl IntoElement> {
-        if self.active.is_some() {
+        if self.runs.shown.is_some() {
             return None;
         }
         let form = self.selected.as_ref()?.questions.as_ref()?;
@@ -237,7 +237,7 @@ impl Workspace {
     }
 
     fn question_form_mut(&mut self) -> Option<&mut QuestionForm> {
-        if self.active.is_some() {
+        if self.runs.shown.is_some() {
             return None;
         }
         self.selected.as_mut()?.questions.as_mut()

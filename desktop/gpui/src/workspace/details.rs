@@ -224,7 +224,8 @@ impl Workspace {
             )
             .child(self.details_context(usage, cx))
             .children(
-                self.active
+                self.runs
+                    .shown
                     .as_ref()
                     .filter(|run| !run.queued.is_empty())
                     .map(|run| {
@@ -400,7 +401,8 @@ impl Workspace {
 
     fn details_outputs(&self, cx: &mut Context<HibiWindow>) -> Option<impl IntoElement> {
         let live = self
-            .active
+            .runs
+            .shown
             .iter()
             .flat_map(|run| run.transcript.finished_tools().rev());
         let saved = self
@@ -457,7 +459,8 @@ impl Workspace {
         let running_jobs = snapshot.map_or(0, |data| data.running_jobs);
         let finished_jobs = snapshot.map_or(0, |data| data.finished_jobs);
         let running_tools = self
-            .active
+            .runs
+            .shown
             .iter()
             .flat_map(|run| run.transcript.running_tools());
         let label = if running_jobs > 0 {
@@ -499,7 +502,7 @@ impl Workspace {
             .label("Send now")
             .tooltip("Send at the next step in the current run")
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(run) = &this.workspace.active {
+                if let Some(run) = &this.workspace.runs.shown {
                     if run
                         .controls
                         .try_send(chat_run::Control::SendNow(id.clone()))

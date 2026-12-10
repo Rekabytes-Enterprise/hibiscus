@@ -36,10 +36,12 @@ mod memories;
 mod projects;
 mod questions;
 pub(crate) mod reply_style;
+mod runs;
 mod session_actions;
 mod tasks;
 mod transcript;
 use projects::ProjectPage;
+use runs::Runs;
 use transcript::LiveTranscript;
 const SIDEBAR_CHAT_LIMIT: usize = 5;
 
@@ -94,7 +96,11 @@ pub(super) struct Workspace {
     model: Option<chat_run::Model>,
     catalog_task: Option<Task<()>>,
     _composer_events: gpui::Subscription,
-    active: Option<ActiveChat>,
+    runs: Runs<ActiveChat>,
+    next_run_id: u64,
+    /// Errors from runs that failed in the background, shown when their chat
+    /// next opens.
+    background_errors: HashMap<PathBuf, String>,
     details: details::Details,
     sidebar_width: gpui::Pixels,
     resizing: Option<gpui::Pixels>,
@@ -125,6 +131,8 @@ pub(super) struct Workspace {
 }
 
 struct ActiveChat {
+    id: u64,
+    folder: PathBuf,
     prompt: String,
     transcript: LiveTranscript,
     attachments: Vec<String>,
@@ -132,10 +140,21 @@ struct ActiveChat {
     controls: SyncSender<chat_run::Control>,
     queued: Vec<chat_run::QueuedPrompt>,
     clear_draft_on_accept: bool,
-    /// Where this run writes. Step 1C parks background runs under this path;
-    /// nothing reads it yet.
-    #[allow(dead_code)]
+    /// The engine accepted this run's prompt; queuing is open. Restored into
+    /// the composer when a parked run comes back on screen.
+    accepted: bool,
+    /// Where this run writes; the run store parks and finds runs by it.
     session: Option<PathBuf>,
+}
+
+impl runs::Run for ActiveChat {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn session(&self) -> Option<&Path> {
+        self.session.as_deref()
+    }
 }
 
 struct SelectedChat {
@@ -167,7 +186,7 @@ impl Workspace {
                         this.workspace.send(prompt, true, window, cx)
                     }
                     Action::Queue(text) => {
-                        if let Some(active) = &this.workspace.active {
+                        if let Some(active) = &this.workspace.runs.shown {
                             if active
                                 .controls
                                 .try_send(chat_run::Control::Queue(text.clone()))
@@ -194,7 +213,7 @@ impl Workspace {
                     Action::DetailsChanged => cx.notify(),
                     Action::OpenMemories => this.workspace.show_memories(window, cx),
                     Action::Stop => {
-                        if let Some(active) = &this.workspace.active {
+                        if let Some(active) = &this.workspace.runs.shown {
                             active.stop.store(true, Ordering::Relaxed);
                         }
                     }
@@ -242,7 +261,9 @@ impl Workspace {
             model: None,
             catalog_task: None,
             _composer_events: composer_events,
-            active: None,
+            runs: Runs::new(),
+            next_run_id: 0,
+            background_errors: HashMap::new(),
             details: details::Details::default(),
             sidebar_width: px(224.),
             resizing: None,
@@ -309,8 +330,29 @@ impl Workspace {
         self.standalone.as_ref() == Some(&self.folder) || self.active_project().is_some()
     }
 
+    /// Park the shown run so another chat can open. On refusal the composer
+    /// shows why and nothing switches. Returns whether the caller may go on.
+    fn park_run(&mut self, window: &mut Window, cx: &mut Context<HibiWindow>) -> bool {
+        let had_run = self.runs.shown.is_some();
+        if let Err(error) = self.runs.park() {
+            self.composer
+                .update(cx, |composer, cx| composer.notice(error, cx));
+            return false;
+        }
+        if had_run {
+            self.activity = None;
+            // Leaves the running state but keeps the draft.
+            self.composer
+                .update(cx, |composer, cx| composer.finished(None, window, cx));
+        }
+        true
+    }
+
     fn show_standalone(&mut self, new: bool, window: &mut Window, cx: &mut Context<HibiWindow>) {
-        if self.active.is_some() || self.choosing_project {
+        if self.choosing_project {
+            return;
+        }
+        if !self.park_run(window, cx) {
             return;
         }
         let Some(folder) = self.standalone.clone() else {
@@ -331,7 +373,10 @@ impl Workspace {
     }
 
     fn new_chat(&mut self, window: &mut Window, cx: &mut Context<HibiWindow>) {
-        if self.active.is_some() || self.choosing_project || !self.has_workspace() {
+        if self.choosing_project || !self.has_workspace() {
+            return;
+        }
+        if !self.park_run(window, cx) {
             return;
         }
         self.settings_open = false;
@@ -421,7 +466,7 @@ impl Workspace {
             .map(|chat| (chat.path.clone(), chat.title.clone()));
         if let Some((path, title)) = chosen {
             window.close_dialog(cx);
-            self.open(path, title, cx);
+            self.open(path, title, window, cx);
         }
     }
 
@@ -773,7 +818,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<HibiWindow>,
     ) {
-        if self.active.is_some()
+        if self.runs.shown.is_some()
             || self.choosing_project
             || !self.has_workspace()
             || self.project_page.is_some()
@@ -781,7 +826,10 @@ impl Workspace {
         {
             return;
         }
+        let id = self.next_run_id;
+        self.next_run_id += 1;
         let folder = self.folder.clone();
+        let run_folder = folder.clone();
         let selected = self.selected.as_ref().map(|chat| chat.path.clone());
         let session = selected.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -808,7 +856,9 @@ impl Workspace {
             });
             return;
         }
-        self.active = Some(ActiveChat {
+        self.runs.shown = Some(ActiveChat {
+            id,
+            folder: run_folder,
             prompt: transcript_prompt,
             transcript: LiveTranscript::default(),
             attachments: attachment_names,
@@ -816,6 +866,7 @@ impl Workspace {
             controls,
             queued: Vec::new(),
             clear_draft_on_accept,
+            accepted: false,
             session,
         });
         self.begin_activity(cx);
@@ -828,7 +879,7 @@ impl Workspace {
             while let Some(event) = receive.recv().await {
                 if let chat_run::Update::Finished(result) = event {
                     let _ = view.update_in(cx, |this, window, cx| {
-                        this.workspace.finish(result, window, cx);
+                        this.workspace.finish_run(id, result, window, cx);
                     });
                     return;
                 }
@@ -836,47 +887,71 @@ impl Workspace {
                     .update_in(cx, |this, window, cx| {
                         let workspace = &mut this.workspace;
                         let follow = workspace.following_chat();
-                        let Some(active) = &mut workspace.active else {
+                        let Some((run, shown)) = workspace.runs.get_mut(id) else {
                             return;
                         };
-                        let transcript = &mut active.transcript;
+                        let transcript = &mut run.transcript;
+                        // Run state always goes to its own run, parked or not.
+                        // Screen state (composer, activity, scroll) only
+                        // applies while the run is the one on screen.
                         match event {
                             chat_run::Update::Accepted => {
-                                // A queued or steered run starts here too, so an
-                                // open thinking panel never carries into it.
-                                workspace.show_thinking = false;
-                                if let Some(activity) = &mut workspace.activity {
-                                    activity.phase = "Thinking…".into();
+                                run.accepted = true;
+                                if shown {
+                                    // A queued or steered run starts here too, so an
+                                    // open thinking panel never carries into it.
+                                    workspace.show_thinking = false;
+                                    if let Some(activity) = &mut workspace.activity {
+                                        activity.phase = "Thinking…".into();
+                                    }
+                                    workspace.composer.update(cx, |composer, cx| {
+                                        composer.accepted(run.clear_draft_on_accept, window, cx)
+                                    })
                                 }
-                                workspace.composer.update(cx, |composer, cx| {
-                                    composer.accepted(active.clear_draft_on_accept, window, cx)
-                                })
                             }
-                            chat_run::Update::QueueReply(reply) => workspace
-                                .composer
-                                .update(cx, |composer, cx| composer.queue_reply(reply, window, cx)),
-                            chat_run::Update::Session(path) => active.session = Some(path),
-                            chat_run::Update::Queue(items) => active.queued = items,
-                            chat_run::Update::Notice(text) => workspace
-                                .composer
-                                .update(cx, |composer, cx| composer.notice(text, cx)),
-                            chat_run::Update::Rejected(text) => workspace
-                                .composer
-                                .update(cx, |composer, cx| composer.rejected(text, cx)),
-                            chat_run::Update::AccountLimit(retry) => workspace
-                                .composer
-                                .update(cx, |composer, cx| composer.account_limit(retry, cx)),
+                            chat_run::Update::QueueReply(reply) => {
+                                if shown {
+                                    workspace.composer.update(cx, |composer, cx| {
+                                        composer.queue_reply(reply, window, cx)
+                                    })
+                                }
+                            }
+                            chat_run::Update::Session(path) => run.session = Some(path),
+                            chat_run::Update::Queue(items) => run.queued = items,
+                            chat_run::Update::Notice(text) => {
+                                if shown {
+                                    workspace
+                                        .composer
+                                        .update(cx, |composer, cx| composer.notice(text, cx))
+                                }
+                            }
+                            chat_run::Update::Rejected(text) => {
+                                if shown {
+                                    workspace
+                                        .composer
+                                        .update(cx, |composer, cx| composer.rejected(text, cx))
+                                }
+                            }
+                            chat_run::Update::AccountLimit(retry) => {
+                                if shown {
+                                    workspace.composer.update(cx, |composer, cx| {
+                                        composer.account_limit(retry, cx)
+                                    })
+                                }
+                            }
                             chat_run::Update::Text(text) => {
                                 transcript.text(&text);
-                                if let Some(activity) = &mut workspace.activity {
-                                    if !matches!(activity.phase.as_str(), "Working…") {
-                                        activity.phase = "Working…".into();
+                                if shown {
+                                    if let Some(activity) = &mut workspace.activity {
+                                        if !matches!(activity.phase.as_str(), "Working…") {
+                                            activity.phase = "Working…".into();
+                                        }
+                                        activity.waiting = false;
                                     }
-                                    activity.waiting = false;
+                                    workspace
+                                        .composer
+                                        .update(cx, |composer, cx| composer.waiting(false, cx));
                                 }
-                                workspace
-                                    .composer
-                                    .update(cx, |composer, cx| composer.waiting(false, cx));
                             }
                             chat_run::Update::User(text) => transcript.user(text),
                             chat_run::Update::AssistantDone(text) => {
@@ -886,41 +961,51 @@ impl Workspace {
                                 name,
                                 activity: tool,
                             } => {
-                                if let Some(activity) = &mut workspace.activity {
-                                    activity.phase = tool_phase(&name).into();
+                                if shown {
+                                    if let Some(activity) = &mut workspace.activity {
+                                        activity.phase = tool_phase(&name).into();
+                                    }
                                 }
                                 transcript.tool_started(name, tool)
                             }
-                            chat_run::Update::ToolDone { id, tool } => {
-                                if let Some(activity) = &mut workspace.activity {
-                                    activity.phase = "Working…".into();
+                            chat_run::Update::ToolDone { id: tool_id, tool } => {
+                                if shown {
+                                    if let Some(activity) = &mut workspace.activity {
+                                        activity.phase = "Working…".into();
+                                    }
                                 }
-                                transcript.tool_finished(id, tool)
+                                transcript.tool_finished(tool_id, tool)
                             }
                             chat_run::Update::Thinking(delta) => {
                                 transcript.thinking(&delta);
                             }
                             chat_run::Update::Compacting(compacting) => {
-                                if let Some(activity) = &mut workspace.activity {
-                                    if compacting {
-                                        activity.phase = "Compacting…".into();
+                                if shown {
+                                    if let Some(activity) = &mut workspace.activity {
+                                        if compacting {
+                                            activity.phase = "Compacting…".into();
+                                        }
                                     }
                                 }
                             }
                             chat_run::Update::Waiting(waiting) => {
-                                if let Some(activity) = &mut workspace.activity {
-                                    activity.waiting = waiting;
+                                if shown {
+                                    if let Some(activity) = &mut workspace.activity {
+                                        activity.waiting = waiting;
+                                    }
+                                    workspace
+                                        .composer
+                                        .update(cx, |composer, cx| composer.waiting(waiting, cx));
                                 }
-                                workspace
-                                    .composer
-                                    .update(cx, |composer, cx| composer.waiting(waiting, cx));
                             }
                             chat_run::Update::Finished(_) => return,
                         }
-                        if follow {
-                            workspace.scroll.scroll_to_bottom();
+                        if shown {
+                            if follow {
+                                workspace.scroll.scroll_to_bottom();
+                            }
+                            cx.notify();
                         }
-                        cx.notify();
                     })
                     .is_err()
                 {
@@ -928,8 +1013,12 @@ impl Workspace {
                 }
             }
             let _ = view.update_in(cx, |this, window, cx| {
-                this.workspace
-                    .finish(Err("The chat stopped unexpectedly.".into()), window, cx);
+                this.workspace.finish_run(
+                    id,
+                    Err("The chat stopped unexpectedly.".into()),
+                    window,
+                    cx,
+                );
             });
         })
         .detach();
@@ -937,6 +1026,38 @@ impl Workspace {
 
     fn following_chat(&self) -> bool {
         self.scroll.max_offset().y + self.scroll.offset().y <= px(24.)
+    }
+
+    /// A run settled. Remove it from the store, then update the screen only
+    /// if it was the shown one; a parked run just refreshes its folder's chat
+    /// list, or keeps its error for the next time its chat opens.
+    fn finish_run(
+        &mut self,
+        id: u64,
+        result: Result<(chat_run::Finished, Result<Vec<SavedSession>, String>), String>,
+        window: &mut Window,
+        cx: &mut Context<HibiWindow>,
+    ) {
+        let Some((run, shown)) = self.runs.remove(id) else {
+            return;
+        };
+        if shown {
+            self.finish(result, window, cx);
+            return;
+        }
+        match result {
+            Ok((_, chats)) => {
+                if run.folder == self.folder {
+                    self.chats = Some(chats);
+                    cx.notify();
+                }
+            }
+            Err(error) => {
+                if let Some(session) = run.session {
+                    self.background_errors.insert(session, error);
+                }
+            }
+        }
     }
 
     fn finish(
@@ -976,7 +1097,6 @@ impl Workspace {
             }
             Err(error) => Some(error),
         };
-        self.active = None;
         self.activity = None;
         self.refresh_details(cx);
         self.composer
@@ -987,8 +1107,14 @@ impl Workspace {
         cx.notify();
     }
 
-    fn open(&mut self, path: PathBuf, title: String, cx: &mut Context<HibiWindow>) {
-        if self.active.is_some() || self.choosing_project || !self.has_workspace() {
+    fn open(
+        &mut self,
+        path: PathBuf,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<HibiWindow>,
+    ) {
+        if self.choosing_project || !self.has_workspace() {
             return;
         }
         self.settings_open = false;
@@ -1000,6 +1126,26 @@ impl Workspace {
             .is_some_and(|chat| chat.path == path && !matches!(chat.preview, Some(Err(_))))
         {
             return;
+        }
+        if !self.park_run(window, cx) {
+            return;
+        }
+        // A parked run for this chat comes back on screen with its live
+        // transcript, exactly as a chat you never left.
+        if let Some(run) = self.runs.take(&path) {
+            let accepted = run.accepted;
+            self.runs.shown = Some(run);
+            self.begin_activity(cx);
+            self.composer.update(cx, |composer, cx| {
+                composer.started(cx);
+                if accepted {
+                    composer.accepted(false, window, cx);
+                }
+            });
+        }
+        if let Some(error) = self.background_errors.remove(&path) {
+            self.composer
+                .update(cx, |composer, cx| composer.notice(error, cx));
         }
 
         self.model = None;
@@ -1099,17 +1245,18 @@ impl Workspace {
                             .when(active, |row| {
                                 row.bg(rgb(0x383838)).text_color(rgb(0xf5f5f5))
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.workspace.open(path.clone(), title.clone(), cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.workspace.open(path.clone(), title.clone(), window, cx);
                             }))
                             .on_key_down(cx.listener(
-                                move |this, event: &gpui::KeyDownEvent, _, cx| {
+                                move |this, event: &gpui::KeyDownEvent, window, cx| {
                                     if !event.is_held
                                         && matches!(event.keystroke.key.as_str(), "enter" | "space")
                                     {
                                         this.workspace.open(
                                             key_path.clone(),
                                             key_title.clone(),
+                                            window,
                                             cx,
                                         );
                                     }
@@ -1192,11 +1339,7 @@ impl Workspace {
                             .pb_3()
                             .child(
                                 sidebar_action("new-chat", "New Chat", "sidebar/plus.svg")
-                                    .disabled(
-                                        self.active.is_some()
-                                            || self.choosing_project
-                                            || self.standalone.is_none(),
-                                    )
+                                    .disabled(self.choosing_project || self.standalone.is_none())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.workspace.show_standalone(true, window, cx)
                                     })),
@@ -1204,7 +1347,7 @@ impl Workspace {
                             .child(
                                 sidebar_action("search-chats", "Search", "sidebar/search.svg")
                                     .disabled(
-                                        self.active.is_some()
+                                        self.runs.shown.is_some()
                                             || self.choosing_project
                                             || !self.has_workspace(),
                                     )
@@ -1215,7 +1358,7 @@ impl Workspace {
                             .child(
                                 sidebar_action("projects", "Projects", "sidebar/folder.svg")
                                     .selected(!self.settings_open && self.project_page.is_some())
-                                    .disabled(self.active.is_some() || self.choosing_project)
+                                    .disabled(self.runs.shown.is_some() || self.choosing_project)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.workspace.show_projects(cx);
                                     })),
@@ -1489,7 +1632,7 @@ impl Workspace {
             .as_ref()
             .map_or("Chats", |chat| chat.title.as_str());
         let content = match self.selected.as_ref().map(|chat| &chat.preview) {
-            None if self.active.is_some() => div(),
+            None if self.runs.shown.is_some() => div(),
             None => transcript_note("Start a conversation or choose a saved chat.".into()),
             Some(None) => transcript_note("Loading conversation…".into()),
             Some(Some(Err(error))) => transcript_note(format!("Couldn't open this chat. {error}")),
@@ -1508,7 +1651,7 @@ impl Workspace {
                     .skip(hidden)
                     .rposition(|message| matches!(message, desktop::ChatPreviewMessage::User(_)))
                     .map_or(0, |index| index + 1);
-                let show_questions = self.active.is_none()
+                let show_questions = self.runs.shown.is_none()
                     && self
                         .selected
                         .as_ref()
@@ -1625,7 +1768,7 @@ impl Workspace {
                             .mx_auto()
                             .child(content)
                             .children(self.pending_questions(cx))
-                            .children(self.active.as_ref().map(|run| {
+                            .children(self.runs.shown.as_ref().map(|run| {
                                 div()
                                     .pt_5()
                                     .flex()
@@ -1659,7 +1802,8 @@ impl Workspace {
                     ),
             )
             .children(
-                self.active
+                self.runs
+                    .shown
                     .as_ref()
                     .filter(|run| !show_details && !run.queued.is_empty())
                     .map(|run| {
