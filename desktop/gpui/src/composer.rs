@@ -20,6 +20,8 @@ use std::path::PathBuf;
 mod picker;
 #[cfg(test)]
 mod uat_2a;
+#[cfg(test)]
+mod uat_2b;
 use picker::PickerPage;
 
 gpui::actions!(
@@ -557,12 +559,7 @@ impl Composer {
 
     pub(super) fn account_limit(&mut self, retry: Option<u64>, cx: &mut Context<Self>) {
         self.account_limit = Some(retry);
-        self.limit_observed = Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|since| since.as_secs() as i64)
-                .unwrap_or(0),
-        );
+        self.limit_observed = Some(unix_now());
         self.limit_five_hours = None;
         self.limit_week = None;
         cx.notify();
@@ -731,6 +728,13 @@ impl Composer {
     }
 }
 
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// "3h 20m" / "12m" for a retry duration.
 fn retry_duration(seconds: u64) -> String {
     let minutes = seconds.div_ceil(60);
@@ -815,14 +819,20 @@ fn notice_text(
     five_hours: Option<&RekaWindow>,
     week: Option<&RekaWindow>,
     observed: Option<i64>,
+    now: i64,
 ) -> Option<(&'static str, Option<String>)> {
     if let Some(retry) = account_limit {
         let title = limit_title(
             five_hours.is_some_and(|window| window.percent == 100),
             week.is_some_and(|window| window.percent == 100),
         );
-        let body = refresh_in(retry, five_hours, week, observed.unwrap_or(0))
-            .map(|seconds| format!("Room again in {}", retry_duration(seconds)));
+        // The refresh time is fixed when the limit arrives, as Svelte's
+        // refreshAt is; what's left of it counts from now.
+        let observed = observed.unwrap_or(now);
+        let body = refresh_in(retry, five_hours, week, observed)
+            .map(|seconds| seconds as i64 - (now - observed))
+            .filter(|left| *left > 0)
+            .map(|left| format!("Room again in {}", retry_duration(left as u64)));
         return Some((title, body));
     }
     let notice = notice?;
@@ -848,6 +858,7 @@ impl Composer {
             self.limit_five_hours.as_ref(),
             self.limit_week.as_ref(),
             self.limit_observed,
+            unix_now(),
         )?;
         Some(
             div()
@@ -1597,14 +1608,14 @@ mod tests {
     fn rooxcode_throttling_and_account_limits_are_distinct() {
         let notice = "Rooxcode HTTP 429: rate limit or shared capacity is exhausted. Nothing was retried or switched automatically. Retry-After: 71584 seconds; retry manually later.";
         assert_eq!(
-            notice_text(None, Some(notice), None, None, None),
+            notice_text(None, Some(notice), None, None, None, 0),
             Some((
                 "Rooxcode is limiting requests",
                 Some("Try again in 19h 54m.".into())
             ))
         );
         assert_eq!(
-            notice_text(Some(Some(61)), Some(notice), None, None, None),
+            notice_text(Some(Some(61)), Some(notice), None, None, Some(0), 0),
             Some((
                 "Rooxcode usage limit reached",
                 Some("Room again in 2m".into())
@@ -1612,7 +1623,9 @@ mod tests {
         );
         let quota = "Rooxcode HTTP 429: the shared daily quota is exhausted.";
         assert_eq!(
-            notice_text(None, Some(quota), None, None, None).unwrap().1,
+            notice_text(None, Some(quota), None, None, None, 0)
+                .unwrap()
+                .1,
             Some(quota.into())
         );
     }
