@@ -671,6 +671,8 @@ impl Workspace {
                             let title = chat.title.clone();
                             let menu_path = path.clone();
                             let menu_title = title.clone();
+                            let (glyph, _) =
+                                row_state(self.is_working(&chat.path), self.working_frame);
                             div()
                                 .flex()
                                 .items_center()
@@ -695,6 +697,7 @@ impl Workspace {
                                         },
                                     )),
                                 )
+                                .children(glyph.map(|glyph| self.working_spinner(glyph, index, cx)))
                                 .child(self.session_menu_button(
                                     cx,
                                     1,

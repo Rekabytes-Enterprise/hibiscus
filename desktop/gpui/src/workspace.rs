@@ -48,6 +48,16 @@ const SIDEBAR_CHAT_LIMIT: usize = 5;
 /// The TUI spinner frames, shared by the reply activity indicator.
 const FLOWERS: [&str; 4] = ["✿", "❀", "✾", "❁"];
 
+/// What a chat row shows for a working run: the spinner glyph, if any, and
+/// whether the actions menu is enabled. Pure so the decision is unit tested.
+fn row_state(working: bool, frame: usize) -> (Option<&'static str>, bool) {
+    if working {
+        (Some(FLOWERS[frame % FLOWERS.len()]), false)
+    } else {
+        (None, true)
+    }
+}
+
 struct Activity {
     started: Instant,
     frame: usize,
@@ -126,6 +136,9 @@ pub(super) struct Workspace {
     chat_older_busy: bool,
     chat_restore: std::cell::Cell<Option<gpui::Pixels>>,
     activity: Option<Activity>,
+    /// One frame counter and one timer drive every sidebar working spinner.
+    working_frame: usize,
+    working_tick: Option<Task<()>>,
     session_menu: Option<(u8, usize)>,
     open_groups: HashMap<String, bool>,
 }
@@ -293,6 +306,8 @@ impl Workspace {
             chat_older_busy: false,
             chat_restore: std::cell::Cell::new(None),
             activity: None,
+            working_frame: 0,
+            working_tick: None,
             session_menu: None,
             open_groups: HashMap::new(),
         };
@@ -353,6 +368,7 @@ impl Workspace {
             .update(cx, |composer, cx| composer.finished(None, window, cx));
         // A parked new chat needs its sidebar row so it can be opened again.
         self.load_chats(cx);
+        self.sync_working_tick(cx);
         true
     }
 
@@ -566,6 +582,7 @@ impl Workspace {
                     .children(results.into_iter().enumerate().map(|(index, chat)| {
                         let view = view.clone();
                         let key_view = view.clone();
+                        let (glyph, _) = row_state(self.is_working(&chat.path), self.working_frame);
                         div()
                             .id(("search-chat-result", index))
                             .rounded_md()
@@ -603,6 +620,7 @@ impl Workspace {
                                     .text_color(rgb(0xbcbcbc)),
                             )
                             .child(div().min_w_0().truncate().child(chat.title.clone()))
+                            .children(glyph.map(|glyph| self.working_spinner(glyph, index, cx)))
                     })),
             )
             .child(div().px_2().pb_2().child(
@@ -679,6 +697,7 @@ impl Workspace {
         let key = (source, index);
         let menu_id = source as usize * 100_000 + index;
         let open = self.session_menu == Some(key);
+        let (_, menu_enabled) = row_state(self.is_working(path), self.working_frame);
         let close_view = cx.entity();
         let menu_view = cx.entity();
         let rename_path = path.to_path_buf();
@@ -696,6 +715,10 @@ impl Workspace {
                         .ghost()
                         .flex_none()
                         .text_color(rgb(0x9a9a9a))
+                        .disabled(!menu_enabled)
+                        .when(!menu_enabled, |button| {
+                            button.tooltip("Wait for this chat to finish")
+                        })
                         .child(
                             // The glyph needs a line box as tall as it is wide, or
                             // the dots sit on the baseline and look low in the row.
@@ -792,6 +815,55 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Whether a run, shown or parked, is working this chat's session.
+    fn is_working(&self, path: &Path) -> bool {
+        self.runs.working().any(|session| session == path)
+    }
+
+    /// One FLOWERS frame after a working chat's title, in the reply activity
+    /// line's colour. flex_none so a long title truncates before it.
+    fn working_spinner(
+        &self,
+        glyph: &'static str,
+        index: usize,
+        cx: &gpui::App,
+    ) -> impl IntoElement {
+        div()
+            .id(("chat-working", index))
+            .flex_none()
+            .text_color(cx.theme().colors.primary)
+            .tooltip(|_, cx| cx.new(|_| Tooltip::new("Working")).into())
+            .child(glyph)
+    }
+
+    /// One 320 ms timer drives every sidebar spinner, at begin_activity's
+    /// speed. It runs only while some run has a session; idle means no timer.
+    fn sync_working_tick(&mut self, cx: &mut Context<HibiWindow>) {
+        if self.runs.working().next().is_none() {
+            self.working_tick = None;
+            return;
+        }
+        if self.working_tick.is_some() {
+            return;
+        }
+        self.working_tick = Some(cx.spawn(async move |view, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(320))
+                .await;
+            let keep = view.update(cx, |this, cx| {
+                if this.workspace.runs.working().next().is_none() {
+                    return false;
+                }
+                this.workspace.working_frame = (this.workspace.working_frame + 1) % FLOWERS.len();
+                cx.notify();
+                true
+            });
+            if !matches!(keep, Ok(true)) {
+                break;
+            }
+        }));
+    }
+
     fn begin_activity(&mut self, cx: &mut Context<HibiWindow>) {
         // Each run starts with its thinking closed; opening is a deliberate click.
         self.show_thinking = false;
@@ -882,6 +954,7 @@ impl Workspace {
         self.begin_activity(cx);
         self.composer
             .update(cx, |composer, cx| composer.started(cx));
+        self.sync_working_tick(cx);
         self.scroll.scroll_to_bottom();
         cx.notify();
 
@@ -901,6 +974,7 @@ impl Workspace {
                             return;
                         };
                         let transcript = &mut run.transcript;
+                        let mut session_arrived = false;
                         // Run state always goes to its own run, parked or not.
                         // Screen state (composer, activity, scroll) only
                         // applies while the run is the one on screen.
@@ -926,7 +1000,10 @@ impl Workspace {
                                     })
                                 }
                             }
-                            chat_run::Update::Session(path) => run.session = Some(path),
+                            chat_run::Update::Session(path) => {
+                                run.session = Some(path);
+                                session_arrived = true;
+                            }
                             chat_run::Update::Queue(items) => run.queued = items,
                             chat_run::Update::Notice(text) => {
                                 if shown {
@@ -1016,6 +1093,10 @@ impl Workspace {
                             }
                             cx.notify();
                         }
+                        if session_arrived {
+                            // A new chat's row can now show a working spinner.
+                            workspace.sync_working_tick(cx);
+                        }
                     })
                     .is_err()
                 {
@@ -1051,6 +1132,7 @@ impl Workspace {
         let Some((run, shown)) = self.runs.remove(id) else {
             return;
         };
+        self.sync_working_tick(cx);
         if shown {
             self.finish(result, window, cx);
             return;
@@ -1253,6 +1335,7 @@ impl Workspace {
                             .selected
                             .as_ref()
                             .is_some_and(|saved| saved.path == chat.path);
+                        let (glyph, _) = row_state(self.is_working(&chat.path), self.working_frame);
                         let path = chat.path.clone();
                         let title = chat.title.clone();
                         let key_path = path.clone();
@@ -1306,6 +1389,9 @@ impl Workspace {
                                             .min_w_0()
                                             .truncate()
                                             .child(chat.title.clone()),
+                                    )
+                                    .children(
+                                        glyph.map(|glyph| self.working_spinner(glyph, index, cx)),
                                     )
                                     .child(self.session_menu_button(
                                         cx,
@@ -1937,4 +2023,20 @@ fn recent_chats(folder: &std::path::Path) -> Result<Vec<SavedSession>, String> {
                 .collect()
         })
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{row_state, FLOWERS};
+
+    #[test]
+    fn row_state_spins_only_for_working_chats() {
+        assert_eq!(row_state(false, 0), (None, true));
+        assert_eq!(row_state(false, 3), (None, true));
+        for (frame, glyph) in FLOWERS.iter().enumerate() {
+            assert_eq!(row_state(true, frame), (Some(*glyph), false));
+        }
+        // The frame counter wraps around the four glyphs.
+        assert_eq!(row_state(true, FLOWERS.len()), (Some(FLOWERS[0]), false));
+    }
 }
