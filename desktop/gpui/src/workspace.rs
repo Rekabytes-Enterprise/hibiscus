@@ -193,6 +193,7 @@ impl Workspace {
                         text,
                         attachments,
                         thinking,
+                        clear_draft,
                     } => {
                         let prompt = chat_run::RunPrompt {
                             text: text.clone(),
@@ -200,7 +201,7 @@ impl Workspace {
                             thinking: thinking.clone(),
                             model: this.workspace.model.clone(),
                         };
-                        this.workspace.send(prompt, true, window, cx)
+                        this.workspace.send(prompt, *clear_draft, window, cx)
                     }
                     Action::Queue(text) => {
                         if let Some(active) = &this.workspace.runs.shown {

@@ -102,6 +102,9 @@ pub(super) enum Action {
         text: String,
         attachments: Vec<Attachment>,
         thinking: Option<String>,
+        /// Clear the draft and attachments once the engine accepts the
+        /// prompt. False for a resend, which didn't come from the draft.
+        clear_draft: bool,
     },
     Stop,
     Queue(String),
@@ -129,6 +132,9 @@ pub(super) struct Composer {
     /// to resend, when nothing came back and it had no attachments. Cleared
     /// wherever the notice is cleared.
     outage: Option<Option<String>>,
+    /// A notice for the run about to start, which `started` shows instead of
+    /// clearing the notice line.
+    next_notice: Option<String>,
     account_limit: Option<Option<u64>>,
     context: Option<ContextUsage>,
     inline_context: bool,
@@ -179,6 +185,7 @@ impl Composer {
             rejected: Vec::new(),
             notice: None,
             outage: None,
+            next_notice: None,
             account_limit: None,
             context: None,
             inline_context: true,
@@ -302,6 +309,7 @@ impl Composer {
                 text,
                 attachments: self.attachments.clone(),
                 thinking: self.thinking.clone(),
+                clear_draft: true,
             });
         }
     }
@@ -409,7 +417,7 @@ impl Composer {
         self.queue_pending = false;
         self.waiting = false;
         self.picker_page = None;
-        self.notice = None;
+        self.notice = self.next_notice.take();
         self.outage = None;
         self.account_limit = None;
         cx.notify();
@@ -493,25 +501,28 @@ impl Composer {
     }
 
     /// Switch to the outage fallback and resend the failed prompt when there
-    /// is one. The notice is set after the send, because starting a run
-    /// clears it.
+    /// is one. The resend leaves the draft alone, and its run keeps the
+    /// switch notice: `started` shows `next_notice` instead of clearing it.
     fn switch_outage_model(&mut self, cx: &mut Context<Self>) {
         let Some(fallback) = self.outage_fallback() else {
             return;
         };
         let resend = self.outage.take().flatten();
         self.choose_model(fallback.clone(), cx);
+        let notice = format!(
+            "Rooxcode is unavailable, so this session switched to {}/{}. Use the model button to change it.",
+            fallback.provider, fallback.id
+        );
         if let Some(text) = resend {
+            self.next_notice = Some(notice.clone());
             cx.emit(Action::Send {
                 text,
                 attachments: Vec::new(),
                 thinking: self.thinking.clone(),
+                clear_draft: false,
             });
         }
-        self.notice = Some(format!(
-            "Rooxcode is unavailable, so this session switched to {}/{}. Use the model button to change it.",
-            fallback.provider, fallback.id
-        ));
+        self.notice = Some(notice);
         cx.notify();
     }
 
@@ -1406,13 +1417,20 @@ mod tests {
         let sends = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
         let sink = sends.clone();
         let _events = cx.update(|_, cx| {
-            cx.subscribe(&composer, move |_, action, _| {
+            // Start the run the way the workspace does, so the test sees what
+            // `started` does to the notice line.
+            cx.subscribe(&composer, move |composer, action, cx| {
                 if let super::Action::Send {
-                    text, attachments, ..
+                    text,
+                    attachments,
+                    clear_draft,
+                    ..
                 } = action
                 {
                     assert!(attachments.is_empty(), "the resend carries no attachments");
+                    assert!(!clear_draft, "the resend leaves the draft alone");
                     sink.borrow_mut().push(text.clone());
+                    composer.update(cx, |composer, cx| composer.started(cx));
                 }
             })
         });
