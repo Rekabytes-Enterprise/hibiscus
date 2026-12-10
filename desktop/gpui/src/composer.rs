@@ -369,7 +369,14 @@ impl Composer {
         let mut paths = Vec::new();
         for entry in item.entries() {
             match entry {
-                ClipboardEntry::ExternalPaths(files) => paths.extend(files.0.iter().cloned()),
+                // Other copied files paste as text, as in the Svelte composer.
+                ClipboardEntry::ExternalPaths(files) => paths.extend(
+                    files
+                        .0
+                        .iter()
+                        .filter(|path| Attachment::from_path(path.to_path_buf()).is_ok())
+                        .cloned(),
+                ),
                 ClipboardEntry::Image(image) => match attachments::from_clipboard_image(image) {
                     Ok(attachment) => paths.push(attachment.path),
                     Err(error) => self.notice = Some(error),
@@ -769,11 +776,7 @@ impl Composer {
                             .tooltip(move |_, cx| cx.new(|_| Tooltip::new(name.clone())).into())
                             .when(!self.running, |thumb| {
                                 thumb.child(
-                                    div()
-                                        .id(("remove-attachment", index))
-                                        .debug_selector(move || {
-                                            format!("remove-attachment-image-{index}")
-                                        })
+                                    remove_attachment_button(index, "image", 12., cx)
                                         .absolute()
                                         .top(px(-6.))
                                         .right(px(-6.))
@@ -785,29 +788,7 @@ impl Composer {
                                         .bg(rgb(0x292929))
                                         .border_1()
                                         .border_color(rgb(0x515151))
-                                        .cursor_pointer()
-                                        .focusable()
-                                        .tab_index(0)
-                                        .hover(|style| style.bg(rgb(0x3b3b3b)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.attachments.remove(index);
-                                            cx.notify();
-                                        }))
-                                        .on_key_down(cx.listener(
-                                            move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                                if !event.is_held
-                                                    && matches!(
-                                                        event.keystroke.key.as_str(),
-                                                        "enter" | "space"
-                                                    )
-                                                {
-                                                    this.attachments.remove(index);
-                                                    cx.notify();
-                                                }
-                                            },
-                                        ))
-                                        .tooltip(|_, cx| cx.new(|_| Tooltip::new("Remove")).into())
-                                        .child(Icon::new(IconName::X).size(px(12.))),
+                                        .hover(|style| style.bg(rgb(0x3b3b3b))),
                                 )
                             })
                             .into_any_element()
@@ -862,35 +843,9 @@ impl Composer {
                             )
                             .when(!self.running, |chip| {
                                 chip.child(
-                                    div()
-                                        .id(("remove-attachment", index))
-                                        .debug_selector(move || {
-                                            format!("remove-attachment-pdf-{index}")
-                                        })
+                                    remove_attachment_button(index, "pdf", 13., cx)
                                         .flex_none()
-                                        .cursor_pointer()
-                                        .focusable()
-                                        .tab_index(0)
-                                        .hover(|style| style.text_color(rgb(0xffffff)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.attachments.remove(index);
-                                            cx.notify();
-                                        }))
-                                        .on_key_down(cx.listener(
-                                            move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                                if !event.is_held
-                                                    && matches!(
-                                                        event.keystroke.key.as_str(),
-                                                        "enter" | "space"
-                                                    )
-                                                {
-                                                    this.attachments.remove(index);
-                                                    cx.notify();
-                                                }
-                                            },
-                                        ))
-                                        .tooltip(|_, cx| cx.new(|_| Tooltip::new("Remove")).into())
-                                        .child(Icon::new(IconName::X).size(px(13.))),
+                                        .hover(|style| style.text_color(rgb(0xffffff))),
                                 )
                             })
                             .into_any_element()
@@ -900,6 +855,34 @@ impl Composer {
         }
         rows
     }
+}
+
+/// The remove button both attachment kinds share: click, Enter or Space
+/// removes the attachment at `index`. Callers add their own placement.
+fn remove_attachment_button(
+    index: usize,
+    kind: &'static str,
+    icon: f32,
+    cx: &mut Context<Composer>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(("remove-attachment", index))
+        .debug_selector(move || format!("remove-attachment-{kind}-{index}"))
+        .cursor_pointer()
+        .focusable()
+        .tab_index(0)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.attachments.remove(index);
+            cx.notify();
+        }))
+        .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+            if !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                this.attachments.remove(index);
+                cx.notify();
+            }
+        }))
+        .tooltip(|_, cx| cx.new(|_| Tooltip::new("Remove")).into())
+        .child(Icon::new(IconName::X).size(px(icon)))
 }
 
 impl Render for Composer {
@@ -1061,6 +1044,7 @@ impl Render for Composer {
 #[cfg(test)]
 mod tests {
     use super::{bind_keys, notice_text, suggestions, Composer};
+    use crate::attachments::TEST_PNG as PNG;
     use gpui::{point, prelude::*, px, size, Keystroke, TestAppContext, VisualTestContext};
     use std::path::PathBuf;
 
@@ -1159,15 +1143,6 @@ mod tests {
         assert_eq!(draft(cx, &composer), "\thello");
     }
 
-    /// A real 1×1 PNG, small enough to inline.
-    const PNG: &[u8] = &[
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
-        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc,
-        0xcf, 0xc0, 0x50, 0x0f, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xa9, 0x8c, 0x21, 0x00, 0x00,
-        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-    ];
-
     #[gpui::test]
     fn paste_attaches_images_and_still_inserts_text(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -1195,6 +1170,22 @@ mod tests {
         cx.dispatch_action(gpui_component::input::Paste);
         assert_eq!(draft(cx, &composer), "pasted text");
         assert_eq!(cx.update(|_, cx| composer.read(cx).attachments.len()), 0);
+
+        // A copied file that can't be attached pastes its path as text, with
+        // no notice, the way the Svelte composer leaves it alone.
+        set_draft(cx, &composer, "");
+        cx.write_to_clipboard(gpui::ClipboardItem {
+            entries: vec![
+                gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                    [PathBuf::from("/tmp/notes.txt")].into_iter().collect(),
+                )),
+                gpui::ClipboardEntry::String(gpui::ClipboardString::new("/tmp/notes.txt".into())),
+            ],
+        });
+        cx.dispatch_action(gpui_component::input::Paste);
+        assert_eq!(draft(cx, &composer), "/tmp/notes.txt");
+        assert_eq!(cx.update(|_, cx| composer.read(cx).attachments.len()), 0);
+        assert!(cx.update(|_, cx| composer.read(cx).notice.is_none()));
     }
 
     /// Writes a real PNG and a minimal PDF for the attachment render tests.
