@@ -1026,7 +1026,28 @@ impl Workspace {
                                 if shown {
                                     workspace.composer.update(cx, |composer, cx| {
                                         composer.account_limit(retry, cx)
+                                    });
+                                    // Load which windows are full; a failed
+                                    // load leaves the banner's defaults.
+                                    let load = Self::fetch_usage(cx);
+                                    cx.spawn(async move |view, cx| {
+                                        let usage = load.await;
+                                        let _ = view.update(cx, |this, cx| {
+                                            if let Ok(usage) = usage {
+                                                this.workspace.composer.update(
+                                                    cx,
+                                                    |composer, cx| {
+                                                        composer.limit_usage(
+                                                            usage.five_hours,
+                                                            usage.week,
+                                                            cx,
+                                                        )
+                                                    },
+                                                );
+                                            }
+                                        });
                                     })
+                                    .detach();
                                 }
                             }
                             chat_run::Update::Text(text) => {

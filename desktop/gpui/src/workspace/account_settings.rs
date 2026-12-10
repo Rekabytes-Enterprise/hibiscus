@@ -6,9 +6,12 @@ const ACCOUNT_SITE: &str = "https://rooxcode.com/account";
 const AVATAR_SITE: &str = "https://rooxcode.com/account/profile";
 
 impl Workspace {
-    pub(super) fn load_account_usage(&mut self, cx: &mut Context<HibiWindow>) {
-        self.usage = None;
-        let load = cx.background_executor().spawn(async {
+    /// Fetches the Rooxcode account page off the UI thread. Shared by the
+    /// account panel and the composer's limit banner.
+    pub(super) fn fetch_usage(
+        cx: &mut Context<HibiWindow>,
+    ) -> Task<Result<desktop::RekaUsage, String>> {
+        cx.background_executor().spawn(async {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -16,7 +19,12 @@ impl Workspace {
             runtime
                 .block_on(desktop::reka_usage())
                 .map_err(|error| error.to_string())
-        });
+        })
+    }
+
+    pub(super) fn load_account_usage(&mut self, cx: &mut Context<HibiWindow>) {
+        self.usage = None;
+        let load = Self::fetch_usage(cx);
         self.usage_task = Some(cx.spawn(async move |view, cx| {
             let usage = load.await;
             let _ = view.update(cx, |this, cx| {

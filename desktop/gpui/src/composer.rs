@@ -14,6 +14,7 @@ use gpui_component::{
     Disableable as _, Icon, Sizable as _,
 };
 use gpui_kit::assets::IconName;
+use hibiscus::desktop::RekaWindow;
 use std::path::PathBuf;
 
 mod picker;
@@ -138,6 +139,11 @@ pub(super) struct Composer {
     /// clearing the notice line.
     next_notice: Option<String>,
     account_limit: Option<Option<u64>>,
+    /// Which Rooxcode windows are full, loaded when the limit arrives.
+    limit_five_hours: Option<RekaWindow>,
+    limit_week: Option<RekaWindow>,
+    /// Unix seconds when the limit arrived, the Svelte notice's observedAt.
+    limit_observed: Option<i64>,
     context: Option<ContextUsage>,
     inline_context: bool,
     model: Option<Model>,
@@ -189,6 +195,9 @@ impl Composer {
             outage: None,
             next_notice: None,
             account_limit: None,
+            limit_five_hours: None,
+            limit_week: None,
+            limit_observed: None,
             context: None,
             inline_context: true,
             model: None,
@@ -422,6 +431,9 @@ impl Composer {
         self.notice = self.next_notice.take();
         self.outage = None;
         self.account_limit = None;
+        self.limit_five_hours = None;
+        self.limit_week = None;
+        self.limit_observed = None;
         cx.notify();
     }
 
@@ -545,6 +557,27 @@ impl Composer {
 
     pub(super) fn account_limit(&mut self, retry: Option<u64>, cx: &mut Context<Self>) {
         self.account_limit = Some(retry);
+        self.limit_observed = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_secs() as i64)
+                .unwrap_or(0),
+        );
+        self.limit_five_hours = None;
+        self.limit_week = None;
+        cx.notify();
+    }
+
+    /// The loaded Rooxcode windows behind the account-limit banner. A failed
+    /// load never calls this, so the defaults stay.
+    pub(super) fn limit_usage(
+        &mut self,
+        five_hours: Option<RekaWindow>,
+        week: Option<RekaWindow>,
+        cx: &mut Context<Self>,
+    ) {
+        self.limit_five_hours = five_hours;
+        self.limit_week = week;
         cx.notify();
     }
 
@@ -609,6 +642,9 @@ impl Composer {
         self.catalog = None;
         self.context = None;
         self.account_limit = None;
+        self.limit_five_hours = None;
+        self.limit_week = None;
+        self.limit_observed = None;
         self.outage = None;
         self.show_model(None, None, cx);
     }
@@ -695,19 +731,59 @@ impl Composer {
     }
 }
 
+/// "3h 20m" / "12m" for a retry duration.
+fn retry_duration(seconds: u64) -> String {
+    let minutes = seconds.div_ceil(60);
+    if minutes >= 60 {
+        format!("{}h {}m", minutes / 60, minutes % 60)
+    } else {
+        format!("{minutes}m")
+    }
+}
+
 fn retry_message(seconds: Option<u64>) -> String {
     match seconds {
         None => "Try again later.".into(),
         Some(0) => "You can try again now.".into(),
-        Some(seconds) => {
-            let minutes = seconds.div_ceil(60);
-            if minutes >= 60 {
-                format!("Try again in {}h {}m.", minutes / 60, minutes % 60)
-            } else {
-                format!("Try again in {minutes}m.")
-            }
+        Some(seconds) => format!("Try again in {}.", retry_duration(seconds)),
+    }
+}
+
+/// Which Rooxcode windows are full, as the Svelte usage notice titles it.
+fn limit_title(five_hours_full: bool, week_full: bool) -> &'static str {
+    match (five_hours_full, week_full) {
+        (true, true) => "5-hour and weekly limits reached",
+        (false, true) => "Weekly usage limit reached",
+        (true, false) => "5-hour usage limit reached",
+        (false, false) => "Rooxcode usage limit reached",
+    }
+}
+
+/// Seconds until there is room again: Retry-After when the engine gave one,
+/// else the latest drops_at of the full windows, kept only when it is in the
+/// future and no more than 7 days ahead.
+fn refresh_in(
+    retry: Option<u64>,
+    five_hours: Option<&RekaWindow>,
+    week: Option<&RekaWindow>,
+    now: i64,
+) -> Option<u64> {
+    if let Some(retry) = retry.filter(|seconds| *seconds > 0) {
+        return Some(retry);
+    }
+    let mut latest = None;
+    for window in [five_hours, week].into_iter().flatten() {
+        if window.percent != 100 {
+            continue;
+        }
+        let Some(drops_at) = window.drops_at else {
+            continue;
+        };
+        if drops_at > now && drops_at <= now + 604_800 {
+            latest = Some(latest.map_or(drops_at, |old: i64| old.max(drops_at)));
         }
     }
+    latest.map(|drops_at| (drops_at - now) as u64)
 }
 
 /// The outage link's text, as the Svelte ChatView words it.
@@ -736,9 +812,18 @@ pub(super) fn is_outage(error: &str) -> bool {
 fn notice_text(
     account_limit: Option<Option<u64>>,
     notice: Option<&str>,
-) -> Option<(&'static str, String)> {
+    five_hours: Option<&RekaWindow>,
+    week: Option<&RekaWindow>,
+    observed: Option<i64>,
+) -> Option<(&'static str, Option<String>)> {
     if let Some(retry) = account_limit {
-        return Some(("Rooxcode account limit reached", retry_message(retry)));
+        let title = limit_title(
+            five_hours.is_some_and(|window| window.percent == 100),
+            week.is_some_and(|window| window.percent == 100),
+        );
+        let body = refresh_in(retry, five_hours, week, observed.unwrap_or(0))
+            .map(|seconds| format!("Room again in {}", retry_duration(seconds)));
+        return Some((title, body));
     }
     let notice = notice?;
     if notice.starts_with("Rooxcode HTTP 429: rate limit or shared capacity is exhausted")
@@ -749,15 +834,21 @@ fn notice_text(
                 .split_once(" seconds")
                 .and_then(|(seconds, _)| seconds.parse().ok())
         });
-        Some(("Rooxcode is limiting requests", retry_message(retry)))
+        Some(("Rooxcode is limiting requests", Some(retry_message(retry))))
     } else {
-        Some(("Chat status", notice.into()))
+        Some(("Chat status", Some(notice.into())))
     }
 }
 
 impl Composer {
     fn notice_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let (title, body) = notice_text(self.account_limit, self.notice.as_deref())?;
+        let (title, body) = notice_text(
+            self.account_limit,
+            self.notice.as_deref(),
+            self.limit_five_hours.as_ref(),
+            self.limit_week.as_ref(),
+            self.limit_observed,
+        )?;
         Some(
             div()
                 .w_full()
@@ -791,7 +882,9 @@ impl Composer {
                                         .text_color(rgb(0xeee1d0))
                                         .child(title),
                                 )
-                                .child(div().text_sm().text_color(rgb(0xcac1b8)).child(body))
+                                .children(body.map(|body| {
+                                    div().text_sm().text_color(rgb(0xcac1b8)).child(body)
+                                }))
                                 .children(self.outage_link(cx)),
                         )
                         .child(
@@ -799,9 +892,12 @@ impl Composer {
                                 .small()
                                 .ghost()
                                 .label("×")
-                                .tooltip("Dismiss notice")
+                                .tooltip("Dismiss")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.account_limit = None;
+                                    this.limit_five_hours = None;
+                                    this.limit_week = None;
+                                    this.limit_observed = None;
                                     this.notice = None;
                                     this.outage = None;
                                     cx.notify();
@@ -813,7 +909,7 @@ impl Composer {
                         Button::new("manage-rooxcode-usage")
                             .small()
                             .outline()
-                            .label("Get more usage ↗")
+                            .label("Get more usage")
                             .on_click(|_, _, cx| cx.open_url("https://rooxcode.reka-bytes.my")),
                     )
                 })),
@@ -1158,7 +1254,10 @@ impl Render for Composer {
 
 #[cfg(test)]
 mod tests {
-    use super::{bind_keys, is_outage, notice_text, suggestions, Composer};
+    use super::{
+        bind_keys, is_outage, limit_title, notice_text, refresh_in, suggestions, Composer,
+        RekaWindow,
+    };
     use crate::attachments::TEST_PNG as PNG;
     use gpui::{point, prelude::*, px, size, Keystroke, TestAppContext, VisualTestContext};
     use std::path::PathBuf;
@@ -1498,18 +1597,72 @@ mod tests {
     fn rooxcode_throttling_and_account_limits_are_distinct() {
         let notice = "Rooxcode HTTP 429: rate limit or shared capacity is exhausted. Nothing was retried or switched automatically. Retry-After: 71584 seconds; retry manually later.";
         assert_eq!(
-            notice_text(None, Some(notice)),
+            notice_text(None, Some(notice), None, None, None),
             Some((
                 "Rooxcode is limiting requests",
-                "Try again in 19h 54m.".into()
+                Some("Try again in 19h 54m.".into())
             ))
         );
         assert_eq!(
-            notice_text(Some(Some(61)), Some(notice)),
-            Some(("Rooxcode account limit reached", "Try again in 2m.".into()))
+            notice_text(Some(Some(61)), Some(notice), None, None, None),
+            Some((
+                "Rooxcode usage limit reached",
+                Some("Room again in 2m".into())
+            ))
         );
         let quota = "Rooxcode HTTP 429: the shared daily quota is exhausted.";
-        assert_eq!(notice_text(None, Some(quota)).unwrap().1, quota);
+        assert_eq!(
+            notice_text(None, Some(quota), None, None, None).unwrap().1,
+            Some(quota.into())
+        );
+    }
+
+    #[test]
+    fn limit_title_names_the_full_windows() {
+        assert_eq!(limit_title(true, true), "5-hour and weekly limits reached");
+        assert_eq!(limit_title(false, true), "Weekly usage limit reached");
+        assert_eq!(limit_title(true, false), "5-hour usage limit reached");
+        assert_eq!(limit_title(false, false), "Rooxcode usage limit reached");
+    }
+
+    #[test]
+    fn refresh_in_prefers_retry_after_then_the_latest_full_window() {
+        let window = |percent: u8, drops_at: Option<i64>| RekaWindow {
+            percent,
+            drops_at,
+            retry_after: None,
+        };
+        let now = 1_000_000;
+        let five = window(100, Some(now + 3_600));
+        let week = window(100, Some(now + 7_200));
+
+        // Retry-After wins when above 0, even against full windows.
+        assert_eq!(
+            refresh_in(Some(120), Some(&five), Some(&week), now),
+            Some(120)
+        );
+        assert_eq!(refresh_in(Some(0), Some(&five), None, now), Some(3_600));
+        assert_eq!(refresh_in(None, Some(&five), None, now), Some(3_600));
+
+        // Otherwise the later drops_at of the full windows.
+        assert_eq!(refresh_in(None, Some(&five), Some(&week), now), Some(7_200));
+
+        // A window that isn't full is ignored, even with a later time.
+        let partial = window(80, Some(now + 9_000));
+        assert_eq!(
+            refresh_in(None, Some(&five), Some(&partial), now),
+            Some(3_600)
+        );
+
+        // A past time and one more than 7 days ahead give nothing.
+        let past = window(100, Some(now - 10));
+        let far = window(100, Some(now + 604_801));
+        assert_eq!(refresh_in(None, Some(&past), None, now), None);
+        assert_eq!(refresh_in(None, Some(&far), None, now), None);
+        assert_eq!(refresh_in(None, None, None, now), None);
+        // Exactly 7 days ahead still counts.
+        let edge = window(100, Some(now + 604_800));
+        assert_eq!(refresh_in(None, Some(&edge), None, now), Some(604_800));
     }
     #[gpui::test]
     fn choosing_a_model_renders_the_row_without_a_hover_conflict(cx: &mut TestAppContext) {
