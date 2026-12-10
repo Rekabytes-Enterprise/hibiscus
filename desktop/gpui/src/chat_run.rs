@@ -369,16 +369,6 @@ pub(super) fn run(
                             return Err(response_error(&event));
                         }
                         send_update(updates, Update::Accepted)?;
-                        if !session_sent {
-                            // Ask again without blocking the event loop: the
-                            // engine may save the new session just after it
-                            // accepts the prompt.
-                            session_request = Some(
-                                engine
-                                    .send(json!({"type":"get_state"}))
-                                    .map_err(|error| error.to_string())?,
-                            );
-                        }
                         if compact {
                             notice = Some("Conversation compacted.".into());
                             break;
@@ -432,8 +422,8 @@ pub(super) fn run(
                     saw_initial_user = true;
                     if !session_sent && session_request.is_none() {
                         // The engine saves the user message before this event,
-                        // so the file exists now even if the post-acceptance
-                        // lookup raced the first save.
+                        // so the file exists now. Asking earlier can race the
+                        // first save and get null.
                         session_request = Some(
                             engine
                                 .send(json!({"type":"get_state"}))
