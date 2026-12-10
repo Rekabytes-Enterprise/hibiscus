@@ -823,6 +823,18 @@ impl Workspace {
         self.runs.working().any(|session| session == path)
     }
 
+    /// How many runs are going, shown and parked. The quit warning counts them.
+    pub(super) fn working_count(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// Stop every run, shown and parked, for quitting.
+    pub(super) fn stop_all_runs(&mut self) {
+        for run in self.runs.iter_mut() {
+            run.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// One FLOWERS frame after a working chat's title, in the reply activity
     /// line's colour. flex_none so a long title truncates before it.
     fn working_spinner(

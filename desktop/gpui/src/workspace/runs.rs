@@ -80,6 +80,17 @@ impl<T: Run> Runs<T> {
         Some((self.background.remove(index), false))
     }
 
+    /// How many runs there are, shown plus background. The quit warning
+    /// counts them.
+    pub fn len(&self) -> usize {
+        usize::from(self.shown.is_some()) + self.background.len()
+    }
+
+    /// Every run, shown first, for stopping them all on quit.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.shown.iter_mut().chain(self.background.iter_mut())
+    }
+
     /// The sessions of every run, shown or parked. Step 1D's sidebar uses this.
     #[allow(dead_code)]
     pub fn working(&self) -> impl Iterator<Item = &Path> {
@@ -213,5 +224,21 @@ mod tests {
         );
         runs.shown = None;
         assert_eq!(runs.working().collect::<Vec<_>>(), [Path::new("/b.jsonl")]);
+    }
+
+    #[test]
+    fn len_counts_shown_and_background_runs() {
+        let mut runs = Runs {
+            shown: None,
+            background: Vec::new(),
+        };
+        assert_eq!(runs.len(), 0);
+        runs.shown = Some(run(1, Some("/a.jsonl")));
+        assert_eq!(runs.len(), 1);
+        runs.background.push(run(2, Some("/b.jsonl")));
+        runs.background.push(run(3, None));
+        assert_eq!(runs.len(), 3);
+        runs.shown = None;
+        assert_eq!(runs.len(), 2);
     }
 }

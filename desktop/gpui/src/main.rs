@@ -93,10 +93,54 @@ struct HibiWindow {
     browsing: bool,
     sign_in: Option<SignInAttempt>,
     sign_in_error: Option<String>,
+    /// The quit warning is up, or Quit was confirmed: the next close goes
+    /// through without a second prompt.
+    quitting: bool,
+}
+
+/// The quit warning's text, as the Svelte app words it.
+fn quit_text(count: usize) -> String {
+    if count == 1 {
+        "A session is still working. Quitting stops it.".into()
+    } else {
+        format!("{count} sessions are still working. Quitting stops them.")
+    }
 }
 
 impl HibiWindow {
     fn new(workspace: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Quitting stops running turns, so closing the window asks first.
+        let view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(view) = view.upgrade() else {
+                return true;
+            };
+            if view.read(cx).quitting || view.read(cx).workspace.working_count() == 0 {
+                return true;
+            }
+            view.update(cx, |this, _| this.quitting = true);
+            let count = view.read(cx).workspace.working_count();
+            let answer = window.prompt(
+                gpui::PromptLevel::Warning,
+                "Quit Hibiscus?",
+                Some(&quit_text(count)),
+                &["Quit", "Cancel"],
+                cx,
+            );
+            cx.spawn(async move |cx| {
+                let quit = matches!(answer.await, Ok(0));
+                view.update(cx, |this, cx| {
+                    if quit {
+                        this.workspace.stop_all_runs();
+                        cx.quit();
+                    } else {
+                        this.quitting = false;
+                    }
+                });
+            })
+            .detach();
+            false
+        });
         let account = cx.background_executor().spawn(async { account() });
         cx.spawn(async move |view, cx| {
             let account = account.await;
@@ -115,6 +159,7 @@ impl HibiWindow {
             browsing: false,
             sign_in: None,
             sign_in_error: None,
+            quitting: false,
         }
     }
     fn start_sign_in(&mut self, cx: &mut Context<Self>) {
@@ -490,4 +535,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .detach();
         });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quit_text;
+
+    #[test]
+    fn quit_text_counts_sessions() {
+        assert_eq!(
+            quit_text(1),
+            "A session is still working. Quitting stops it."
+        );
+        assert_eq!(
+            quit_text(3),
+            "3 sessions are still working. Quitting stops them."
+        );
+    }
 }
