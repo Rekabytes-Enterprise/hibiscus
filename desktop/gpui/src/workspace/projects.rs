@@ -241,7 +241,7 @@ impl Workspace {
                     .child(
                         sidebar_action("standalone-chats", "Chats", "sidebar/chat.svg")
                             .selected(active && self.project_page.is_none() && !self.settings_open)
-                            .disabled(self.runs.shown.is_some() || self.choosing_project)
+                            .disabled(self.choosing_project)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.workspace.show_standalone(false, window, cx)
                             })),

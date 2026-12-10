@@ -145,6 +145,10 @@ struct ActiveChat {
     accepted: bool,
     /// Where this run writes; the run store parks and finds runs by it.
     session: Option<PathBuf>,
+    /// The chat as it was on screen when the run was parked. Reopening puts
+    /// it back instead of reading the file, which already holds the prompt
+    /// and finished steps the live transcript shows.
+    view: Option<SelectedChat>,
 }
 
 impl runs::Run for ActiveChat {
@@ -333,18 +337,22 @@ impl Workspace {
     /// Park the shown run so another chat can open. On refusal the composer
     /// shows why and nothing switches. Returns whether the caller may go on.
     fn park_run(&mut self, window: &mut Window, cx: &mut Context<HibiWindow>) -> bool {
-        let had_run = self.runs.shown.is_some();
+        let Some(run) = self.runs.shown.as_mut() else {
+            return true;
+        };
+        run.view = self.selected.take();
         if let Err(error) = self.runs.park() {
+            self.selected = self.runs.shown.as_mut().and_then(|run| run.view.take());
             self.composer
                 .update(cx, |composer, cx| composer.notice(error, cx));
             return false;
         }
-        if had_run {
-            self.activity = None;
-            // Leaves the running state but keeps the draft.
-            self.composer
-                .update(cx, |composer, cx| composer.finished(None, window, cx));
-        }
+        self.activity = None;
+        // Leaves the running state but keeps the draft.
+        self.composer
+            .update(cx, |composer, cx| composer.finished(None, window, cx));
+        // A parked new chat needs its sidebar row so it can be opened again.
+        self.load_chats(cx);
         true
     }
 
@@ -352,13 +360,14 @@ impl Workspace {
         if self.choosing_project {
             return;
         }
-        if !self.park_run(window, cx) {
-            return;
-        }
         let Some(folder) = self.standalone.clone() else {
             return;
         };
         let switching = self.folder != folder;
+        // Only leaving the chat on screen parks its run.
+        if (new || switching) && !self.park_run(window, cx) {
+            return;
+        }
         if switching {
             self.folder = folder;
             self.load_chats(cx);
@@ -868,6 +877,7 @@ impl Workspace {
             clear_draft_on_accept,
             accepted: false,
             session,
+            view: None,
         });
         self.begin_activity(cx);
         self.composer
@@ -1127,21 +1137,44 @@ impl Workspace {
         {
             return;
         }
+        if self
+            .runs
+            .shown
+            .as_ref()
+            .is_some_and(|run| run.session.as_deref() == Some(path.as_path()))
+        {
+            return;
+        }
         if !self.park_run(window, cx) {
             return;
         }
-        // A parked run for this chat comes back on screen with its live
-        // transcript, exactly as a chat you never left.
-        if let Some(run) = self.runs.take(&path) {
+        // A parked run for this chat comes back on screen with the chat as it
+        // was when you left it, plus its live transcript.
+        if let Some(mut run) = self.runs.take(&path) {
+            let view = run.view.take();
             let accepted = run.accepted;
             self.runs.shown = Some(run);
-            self.begin_activity(cx);
+            self.reset_chat(cx);
+            let model = view
+                .as_ref()
+                .and_then(|chat| chat.preview.as_ref()?.as_ref().ok())
+                .map(|preview| (preview.model.clone(), preview.thinking.clone()));
+            self.selected = view;
             self.composer.update(cx, |composer, cx| {
+                if let Some((model, thinking)) = model {
+                    composer.show_model(model, Some(thinking), cx);
+                }
                 composer.started(cx);
                 if accepted {
                     composer.accepted(false, window, cx);
                 }
             });
+            self.begin_activity(cx);
+            self.scroll.scroll_to_bottom();
+            self.load_models(false, cx);
+            self.refresh_details(cx);
+            cx.notify();
+            return;
         }
         if let Some(error) = self.background_errors.remove(&path) {
             self.composer

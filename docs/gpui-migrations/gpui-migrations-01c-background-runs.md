@@ -39,7 +39,7 @@ Files: `desktop/gpui/src/workspace.rs`, plus one new file `desktop/gpui/src/work
    - call `composer.finished(None, ..)` so the composer leaves its running state but keeps the draft
    - carry on with the open or new chat as normal.
    `choosing_project` and the other early returns stay as they are.
-4. **Opening a working chat.** In `open(path)`, before loading the preview: if `runs.take(&path)` returns a run, make it `runs.shown`, restart the activity spinner (`begin_activity`), call `composer.started`, and load the preview as usual. The live transcript in `ActiveChat.transcript` sits under the preview exactly as it does for a shown run today.
+4. **Opening a working chat.** When parking, move `self.selected` into the run (`ActiveChat.view`), and reload the chat list so a parked new chat gets its sidebar row. In `open(path)`: if `runs.take(&path)` returns a run, make it `runs.shown`, put its saved `view` back as `self.selected`, restart the activity spinner (`begin_activity`) and call `composer.started`. Don't reload the chat from disk: the engine has already saved the prompt and finished steps there, and the live transcript would show them a second time.
 5. **Routing events.** In the receive loop, replace `let Some(active) = &mut workspace.active` with `runs.get_mut(id)`. Updates that change the run (`Text`, `User`, `AssistantDone`, `ToolStarted`, `ToolDone`, `Queue`, `Thinking`, `Session`) always go to that run. Updates that change the screen (`Accepted`'s composer call, `QueueReply`, `Notice`, `Rejected`, `AccountLimit`, `Waiting`, `Compacting`, activity phase, scrolling) only apply when the run is shown.
 6. **Finishing.** On `Update::Finished`, `runs.remove(id)`:
    - Shown: run the current `finish` as it is.
