@@ -40,6 +40,8 @@ mod runs;
 mod session_actions;
 mod tasks;
 mod transcript;
+#[cfg(test)]
+mod uat_2a;
 use projects::ProjectPage;
 use runs::Runs;
 use transcript::LiveTranscript;
@@ -1135,15 +1137,9 @@ impl Workspace {
         };
         self.sync_working_tick(cx);
         if shown {
-            // A Rooxcode outage offers another model; the failed prompt can
-            // be resent only when nothing came back and it had no attachments.
-            let outage = match &result {
-                Err(error) if is_outage(error) => Some(
-                    (run.attachments.is_empty() && run.transcript.is_empty())
-                        .then(|| run.prompt.clone()),
-                ),
-                _ => None,
-            };
+            let outage = result.as_ref().err().and_then(|error| {
+                outage_resend(error, &run.prompt, &run.attachments, &run.transcript)
+            });
             self.finish(result, window, cx);
             if let Some(resend) = outage {
                 self.composer
@@ -2026,6 +2022,18 @@ fn transcript_note(text: String) -> gpui::Div {
         .text_sm()
         .text_color(rgb(0xaaaaaa))
         .child(text)
+}
+
+/// A Rooxcode outage offers another model: `Some(resend)`. The failed prompt
+/// is resent only when nothing came back and it had no attachments.
+fn outage_resend(
+    error: &str,
+    prompt: &str,
+    attachments: &[String],
+    transcript: &LiveTranscript,
+) -> Option<Option<String>> {
+    is_outage(error)
+        .then(|| (attachments.is_empty() && transcript.is_empty()).then(|| prompt.to_owned()))
 }
 
 fn recent_chats(folder: &std::path::Path) -> Result<Vec<SavedSession>, String> {

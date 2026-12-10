@@ -17,6 +17,8 @@ use gpui_kit::assets::IconName;
 use std::path::PathBuf;
 
 mod picker;
+#[cfg(test)]
+mod uat_2a;
 use picker::PickerPage;
 
 gpui::actions!(
@@ -708,6 +710,16 @@ fn retry_message(seconds: Option<u64>) -> String {
     }
 }
 
+/// The outage link's text, as the Svelte ChatView words it.
+fn outage_label(fallback: &Model, resend: bool) -> String {
+    let model = format!("{}/{}", fallback.provider, fallback.id);
+    if resend {
+        format!("Switch to {model} and send again")
+    } else {
+        format!("Switch to {model}")
+    }
+}
+
 /// Rooxcode errors that mean the gateway or its upstream is down, the same
 /// rule as the Svelte app's DOWN, without a regex dependency.
 pub(super) fn is_outage(error: &str) -> bool {
@@ -814,14 +826,7 @@ impl Composer {
     fn outage_link(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let resend = self.outage.as_ref()?;
         let fallback = self.outage_fallback()?;
-        let label = if resend.is_some() {
-            format!(
-                "Switch to {}/{} and send again",
-                fallback.provider, fallback.id
-            )
-        } else {
-            format!("Switch to {}/{}", fallback.provider, fallback.id)
-        };
+        let label = outage_label(&fallback, resend.is_some());
         Some(
             div()
                 .id("outage-switch-model")
