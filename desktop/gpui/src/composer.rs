@@ -9,6 +9,7 @@ use gpui::{
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     input::{Enter, InputEvent, InputState, Textarea, TextareaState},
+    theme::ActiveTheme,
     tooltip::Tooltip,
     Disableable as _, Icon, Sizable as _,
 };
@@ -124,6 +125,10 @@ pub(super) struct Composer {
     waiting: bool,
     rejected: Vec<String>,
     notice: Option<String>,
+    /// A Rooxcode outage ended the run: the inner Option is the failed prompt
+    /// to resend, when nothing came back and it had no attachments. Cleared
+    /// wherever the notice is cleared.
+    outage: Option<Option<String>>,
     account_limit: Option<Option<u64>>,
     context: Option<ContextUsage>,
     inline_context: bool,
@@ -173,6 +178,7 @@ impl Composer {
             waiting: false,
             rejected: Vec::new(),
             notice: None,
+            outage: None,
             account_limit: None,
             context: None,
             inline_context: true,
@@ -404,6 +410,7 @@ impl Composer {
         self.waiting = false;
         self.picker_page = None;
         self.notice = None;
+        self.outage = None;
         self.account_limit = None;
         cx.notify();
     }
@@ -426,6 +433,7 @@ impl Composer {
                 .update(cx, |draft, cx| draft.set_value("", window, cx));
         }
         self.notice = notice;
+        self.outage = None;
         cx.notify();
     }
     pub(super) fn accepted(
@@ -464,6 +472,46 @@ impl Composer {
 
     pub(super) fn notice(&mut self, notice: String, cx: &mut Context<Self>) {
         self.notice = Some(notice);
+        cx.notify();
+    }
+
+    /// A Rooxcode outage ended the run. `resend` is the failed prompt when
+    /// nothing came back and it had no attachments.
+    pub(super) fn outage(&mut self, resend: Option<String>, cx: &mut Context<Self>) {
+        self.outage = Some(resend);
+        cx.notify();
+    }
+
+    /// The first model another provider offers, for when Rooxcode is down.
+    fn outage_fallback(&self) -> Option<Model> {
+        let catalog = self.catalog.as_ref()?.as_ref().ok()?;
+        catalog
+            .models
+            .iter()
+            .find(|entry| entry.model.provider != "rooxcode")
+            .map(|entry| entry.model.clone())
+    }
+
+    /// Switch to the outage fallback and resend the failed prompt when there
+    /// is one. The notice is set after the send, because starting a run
+    /// clears it.
+    fn switch_outage_model(&mut self, cx: &mut Context<Self>) {
+        let Some(fallback) = self.outage_fallback() else {
+            return;
+        };
+        let resend = self.outage.take().flatten();
+        self.choose_model(fallback.clone(), cx);
+        if let Some(text) = resend {
+            cx.emit(Action::Send {
+                text,
+                attachments: Vec::new(),
+                thinking: self.thinking.clone(),
+            });
+        }
+        self.notice = Some(format!(
+            "Rooxcode is unavailable, so this session switched to {}/{}. Use the model button to change it.",
+            fallback.provider, fallback.id
+        ));
         cx.notify();
     }
 
@@ -548,6 +596,7 @@ impl Composer {
         self.catalog = None;
         self.context = None;
         self.account_limit = None;
+        self.outage = None;
         self.show_model(None, None, cx);
     }
 
@@ -648,6 +697,19 @@ fn retry_message(seconds: Option<u64>) -> String {
     }
 }
 
+/// Rooxcode errors that mean the gateway or its upstream is down, the same
+/// rule as the Svelte app's DOWN, without a regex dependency.
+pub(super) fn is_outage(error: &str) -> bool {
+    if let Some(rest) = error.strip_prefix("Rooxcode HTTP 5") {
+        let bytes = rest.as_bytes();
+        return bytes.len() >= 3
+            && bytes[0].is_ascii_digit()
+            && bytes[1].is_ascii_digit()
+            && bytes[2] == b':';
+    }
+    error.starts_with("Rooxcode model discovery failed")
+}
+
 fn notice_text(
     account_limit: Option<Option<u64>>,
     notice: Option<&str>,
@@ -706,7 +768,8 @@ impl Composer {
                                         .text_color(rgb(0xeee1d0))
                                         .child(title),
                                 )
-                                .child(div().text_sm().text_color(rgb(0xcac1b8)).child(body)),
+                                .child(div().text_sm().text_color(rgb(0xcac1b8)).child(body))
+                                .children(self.outage_link(cx)),
                         )
                         .child(
                             Button::new("dismiss-chat-notice")
@@ -717,6 +780,7 @@ impl Composer {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.account_limit = None;
                                     this.notice = None;
+                                    this.outage = None;
                                     cx.notify();
                                 })),
                         ),
@@ -730,6 +794,41 @@ impl Composer {
                             .on_click(|_, _, cx| cx.open_url("https://rooxcode.reka-bytes.my")),
                     )
                 })),
+        )
+    }
+
+    /// The outage fallback link under the notice body: switch to the first
+    /// model another provider offers, resending the failed prompt when
+    /// nothing came back.
+    fn outage_link(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let resend = self.outage.as_ref()?;
+        let fallback = self.outage_fallback()?;
+        let label = if resend.is_some() {
+            format!(
+                "Switch to {}/{} and send again",
+                fallback.provider, fallback.id
+            )
+        } else {
+            format!("Switch to {}/{}", fallback.provider, fallback.id)
+        };
+        Some(
+            div()
+                .id("outage-switch-model")
+                .debug_selector(|| "outage-switch-model".into())
+                .w_full()
+                .flex()
+                .child(
+                    Button::new("outage-switch-model-button")
+                        .small()
+                        .ghost()
+                        .label(label)
+                        .text_size(px(14.))
+                        .text_color(cx.theme().colors.primary)
+                        .justify_start()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.switch_outage_model(cx);
+                        })),
+                ),
         )
     }
 }
@@ -1043,7 +1142,7 @@ impl Render for Composer {
 
 #[cfg(test)]
 mod tests {
-    use super::{bind_keys, notice_text, suggestions, Composer};
+    use super::{bind_keys, is_outage, notice_text, suggestions, Composer};
     use crate::attachments::TEST_PNG as PNG;
     use gpui::{point, prelude::*, px, size, Keystroke, TestAppContext, VisualTestContext};
     use std::path::PathBuf;
@@ -1264,6 +1363,112 @@ mod tests {
         assert_eq!(cx.update(|_, cx| composer.read(cx).attachments.len()), 1);
         assert!(!cx.update(|_, cx| composer.read(cx).attachments[0].is_pdf()));
         assert!(cx.debug_bounds("attachment-image-0").is_some());
+    }
+
+    #[test]
+    fn outage_matches_only_rooxcode_server_errors() {
+        assert!(is_outage("Rooxcode HTTP 503: x"));
+        assert!(is_outage("Rooxcode model discovery failed: x"));
+        assert!(!is_outage("Rooxcode HTTP 429: x"));
+        assert!(!is_outage("OpenRouter HTTP 503: x"));
+        assert!(!is_outage("Rooxcode HTTP 5: x"));
+    }
+
+    fn outage_catalog() -> super::ModelCatalog {
+        let entry = |provider: &str, id: &str| crate::chat_run::CatalogModel {
+            model: super::Model {
+                provider: provider.into(),
+                id: id.into(),
+            },
+            thinking_levels: vec![],
+            context_window: None,
+            reasoning: false,
+            images: false,
+        };
+        super::ModelCatalog {
+            models: vec![
+                entry("rooxcode", "Omni-v1-flash"),
+                entry("openrouter", "qwen3.7-max"),
+            ],
+            thinking: None,
+            context: None,
+            current: None,
+            notice: None,
+            extensions: vec![],
+        }
+    }
+
+    #[gpui::test]
+    fn the_outage_link_switches_model_and_resends(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (composer, cx) = cx.add_window_view(Composer::new);
+
+        let sends = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let sink = sends.clone();
+        let _events = cx.update(|_, cx| {
+            cx.subscribe(&composer, move |_, action, _| {
+                if let super::Action::Send {
+                    text, attachments, ..
+                } = action
+                {
+                    assert!(attachments.is_empty(), "the resend carries no attachments");
+                    sink.borrow_mut().push(text.clone());
+                }
+            })
+        });
+
+        let show_outage = |cx: &mut VisualTestContext, resend: Option<&str>| {
+            cx.update(|_, cx| {
+                composer.update(cx, |c, cx| {
+                    c.catalog = Some(Ok(outage_catalog()));
+                    c.notice(
+                        "Rooxcode HTTP 503: the upstream service is unavailable".into(),
+                        cx,
+                    );
+                    c.outage(resend.map(str::to_owned), cx);
+                })
+            });
+            draw_composer(cx, &composer);
+        };
+        let click_link = |cx: &mut VisualTestContext| {
+            let link = cx
+                .debug_bounds("outage-switch-model")
+                .expect("the outage link shows");
+            // The button sits at the left edge of the full-width row.
+            cx.simulate_click(
+                point(link.origin.x + px(10.), link.center().y),
+                gpui::Modifiers::default(),
+            );
+            draw_composer(cx, &composer);
+        };
+        let openrouter = super::Model {
+            provider: "openrouter".into(),
+            id: "qwen3.7-max".into(),
+        };
+
+        // With a prompt to resend, the link switches model and sends it.
+        show_outage(cx, Some("hello"));
+        click_link(cx);
+        assert_eq!(sends.borrow().as_slice(), ["hello"]);
+        assert_eq!(
+            cx.update(|_, cx| composer.read(cx).current_model().cloned()),
+            Some(openrouter.clone())
+        );
+        assert_eq!(
+            cx.update(|_, cx| composer.read(cx).notice.clone())
+                .as_deref(),
+            Some("Rooxcode is unavailable, so this session switched to openrouter/qwen3.7-max. Use the model button to change it.")
+        );
+
+        // Without a prompt, the link only switches the model.
+        sends.borrow_mut().clear();
+        show_outage(cx, None);
+        click_link(cx);
+        assert!(sends.borrow().is_empty(), "no prompt means no send");
+        assert_eq!(
+            cx.update(|_, cx| composer.read(cx).current_model().cloned()),
+            Some(openrouter)
+        );
     }
 
     #[test]

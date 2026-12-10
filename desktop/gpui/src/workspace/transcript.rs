@@ -375,6 +375,19 @@ impl LiveTranscript {
         }
     }
 
+    /// Whether nothing of the turn came back: no reply text and no tool rows.
+    /// The outage fallback resends the failed prompt only when this holds.
+    pub fn is_empty(&self) -> bool {
+        !self.entries.iter().any(|entry| {
+            matches!(
+                entry,
+                Entry::Message(ChatPreviewMessage::Assistant(_))
+                    | Entry::Message(ChatPreviewMessage::Tool(_))
+                    | Entry::Tool { .. }
+            )
+        })
+    }
+
     pub(super) fn finished_tools(&self) -> impl DoubleEndedIterator<Item = &ChatPreviewTool> {
         self.entries.iter().filter_map(|entry| match entry {
             Entry::Message(ChatPreviewMessage::Tool(tool)) => Some(tool),

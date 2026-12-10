@@ -1,7 +1,7 @@
 use super::providers::{Event as ProviderEvent, Providers};
 use super::{
     chat_run,
-    composer::{Action, Composer},
+    composer::{is_outage, Action, Composer},
     Account, HibiWindow, INSET_TITLEBAR,
 };
 use gpui::{
@@ -1134,7 +1134,20 @@ impl Workspace {
         };
         self.sync_working_tick(cx);
         if shown {
+            // A Rooxcode outage offers another model; the failed prompt can
+            // be resent only when nothing came back and it had no attachments.
+            let outage = match &result {
+                Err(error) if is_outage(error) => Some(
+                    (run.attachments.is_empty() && run.transcript.is_empty())
+                        .then(|| run.prompt.clone()),
+                ),
+                _ => None,
+            };
             self.finish(result, window, cx);
+            if let Some(resend) = outage {
+                self.composer
+                    .update(cx, |composer, cx| composer.outage(resend, cx));
+            }
             return;
         }
         match result {
