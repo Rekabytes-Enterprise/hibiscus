@@ -526,7 +526,7 @@ impl Workspace {
     }
 }
 
-fn workspace_output(folder: &Path, file: &Path) -> Option<PathBuf> {
+pub(super) fn workspace_output(folder: &Path, file: &Path) -> Option<PathBuf> {
     let folder = folder.canonicalize().ok()?;
     let file = folder.join(file).canonicalize().ok()?;
     (file.starts_with(folder) && file.is_file()).then_some(file)
