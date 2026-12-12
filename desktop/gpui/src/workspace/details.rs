@@ -431,11 +431,17 @@ impl Workspace {
                 let path = path.clone();
                 let folder = self.working_folder().to_owned();
                 Button::new(("details-output", index)).small().ghost().w_full().justify_start()
-                    .tooltip(format!("Reveal {}", path.display()))
-                    .child(div().min_w_0().truncate().child(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()))
+                    .tooltip(format!("Open {}", path.display()))
+                    .child(
+                        div().flex().items_center().gap_1().min_w_0()
+                            .child(div().flex_none().child(
+                                gpui_component::Icon::new(IconName::FileText).size(px(16.)),
+                            ))
+                            .child(div().min_w_0().truncate().child(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned())),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(file) = workspace_output(&folder, &path) {
-                            cx.reveal_path(&file);
+                            cx.open_with_system(&file);
                         } else {
                             this.workspace.composer.update(cx, |composer, cx| {
                                 composer.notice("This output is missing or outside the current workspace.".into(), cx);
@@ -604,11 +610,28 @@ fn diff_counts(diff: &str) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::diff_counts;
+    use super::{diff_counts, workspace_output, Path};
 
     #[test]
     fn change_counts_include_diff_markers_in_actual_source_lines() {
         let diff = "diff --git a/src b/src\n--- a/src\n+++ b/src\n@@ -1 +1,2 @@\n---value\n+++value\n+return value\ndiff --git a/more b/more\n--- a/more\n+++ b/more\n@@ -2 +2 @@\n-current\n+next";
         assert_eq!(diff_counts(diff), (3, 2));
+    }
+
+    #[test]
+    fn workspace_output_accepts_only_files_inside_the_folder() {
+        let folder = std::env::temp_dir().join("hibiscus-details-output-test");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), "a").unwrap();
+        std::fs::write(
+            std::env::temp_dir().join("hibiscus-details-outside.txt"),
+            "o",
+        )
+        .unwrap();
+
+        assert!(workspace_output(&folder, Path::new("a.txt")).is_some());
+        assert!(workspace_output(&folder, Path::new("../hibiscus-details-outside.txt")).is_none());
+        assert!(workspace_output(&folder, Path::new("missing.txt")).is_none());
+        assert!(workspace_output(&folder, Path::new(".")).is_none());
     }
 }
